@@ -1,7 +1,7 @@
 local ADDON_NAME, GTV = ...
 
 GTV.ADDON_NAME = ADDON_NAME
-GTV.VERSION = "0.5.0"
+GTV.VERSION = "0.6.0"
 GTV.PREFIX = "GTV1"
 GTV.MEDIA_PATH = "Interface\\AddOns\\GuildTabardVote\\Media\\"
 
@@ -147,18 +147,44 @@ function GTV:CreateBackdropFrame(parent, name, opts)
     return frame
 end
 
-function GTV:AttachDrag(frame, handle)
+function GTV:AttachDrag(frame, handle, onDragStateChange)
     frame:SetMovable(true)
     frame:SetClampedToScreen(true)
     local target = handle or frame
     target:EnableMouse(true)
     target:RegisterForDrag("LeftButton")
+    local isDragging = false
+
+    local function stopDrag()
+        if not isDragging then
+            return
+        end
+        isDragging = false
+        frame:StopMovingOrSizing()
+        -- Snap window to exact integer screen pixels so DX12 3D Model viewports never suffer sub-pixel artifacts
+        if frame.GetLeft and frame.GetTop and UIParent then
+            local left = frame:GetLeft()
+            local top = frame:GetTop()
+            local parentH = UIParent.GetHeight and UIParent:GetHeight()
+            if left and top and parentH then
+                frame:ClearAllPoints()
+                frame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", math.floor(left + 0.5), -math.floor((parentH - top) + 0.5))
+            end
+        end
+        if onDragStateChange then
+            onDragStateChange(false)
+        end
+    end
+
     target:SetScript("OnDragStart", function()
+        isDragging = true
+        if onDragStateChange then
+            onDragStateChange(true)
+        end
         frame:StartMoving()
     end)
-    target:SetScript("OnDragStop", function()
-        frame:StopMovingOrSizing()
-    end)
+    target:SetScript("OnDragStop", stopDrag)
+    frame:HookScript("OnHide", stopDrag)
 end
 
 -- Hook Blizzard's TabardFrame & TabardModel safely (zero taint via hooksecurefunc)

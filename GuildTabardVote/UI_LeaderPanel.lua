@@ -134,7 +134,11 @@ local function EnsurePanel()
     end
     f:EnableMouse(true)
     f:Hide()
-    GTV:AttachDrag(f)
+    GTV:AttachDrag(f, nil, function(dragging)
+        if f.standaloneModel and f.standaloneModel.SetWindowDragging then
+            f.standaloneModel:SetWindowDragging(dragging)
+        end
+    end)
 
     local icon = f:CreateTexture(nil, "ARTWORK")
     icon:SetSize(24, 24)
@@ -190,7 +194,7 @@ local function EnsurePanel()
 
     -- Standalone Designer sub-pane (hidden when docked to Blizzard TabardFrame)
     local designerPane = GTV:CreateBackdropFrame(f, nil, {
-        bgColor = { 0.04, 0.05, 0.08, 0.92 },
+        bgColor = { 0.04, 0.05, 0.08, 1.0 },
         borderColor = { 0.45, 0.38, 0.22, 0.82 },
     })
     designerPane:SetSize(222, 422)

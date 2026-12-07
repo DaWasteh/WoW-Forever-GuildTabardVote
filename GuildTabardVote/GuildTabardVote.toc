@@ -4,7 +4,7 @@
 ## Notes: Persistent guild tabard design board, dedicated Guild Master anonymous results menu, live & timed multi-day voting, real-time 3D/2D sync, and saved designs.
 ## Notes-deDE: Gildenweites Wappen-Board, eigenes Gildenmeister-Auswertungsmenü (anonym), Live- & mehrtägige Abstimmungen, Live-3D/2D-Vorschau und Designs speichern/laden.
 ## Author: DaWasteh
-## Version: 0.5.0
+## Version: 0.6.0
 ## IconTexture: Interface\AddOns\GuildTabardVote\Media\icon
 ## Category: Guild
 ## Category-deDE: Gilde

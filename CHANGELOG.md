@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6 (2026-12-07)
+
+### Fixed 3D Character Tabard Rendering & Eliminated Fast-Drag DX12 Artifacts
+- **Fixed Tabard Not Loading Onto the 3D Preview Character (`TabardSync.lua`, `UI_MemberWindow.lua`):**
+  - Fixed the GM-tab startup race where opening `/wappen` directly on the `GM-Auswertung` tab briefly showed and immediately hid the 3D stage on the same frame — aborting WoW's asynchronous `SetUnit("player")` while leaving `unitInitialized = true` permanently stuck. `stage` now starts hidden, tab visibility is applied *before* `f:Show()`, and `OnHide` resets `unitInitialized` if hidden before `OnModelLoaded` completes.
+  - Switched `TabardSync:SeekModel` and Designer `Zufällig` strictly to **Blizzard-native `CycleVariation(varIndex, ±1)` calls only** (never passing `|delta| > 1` which some WoW C++ `TabardModel` builds clamp/ignore or fail to composite visually), while keeping the O(1) FileDataID decoder so full switches stay ultra-fast (~60 gentle steps at ≤ 12/frame instead of 3,332!).
+  - Restored exact Blizzard 1-argument `SetUnit("player")` + `InitializeTabardColors()` and added a 1-frame-separated visual composite re-bake after `OnModelLoaded` so the custom guild tabard is always rendered onto the 3D character mesh.
+- **Eliminated Random Artifacts When Dragging Fast Across the Screen (`Core.lua`, `TabardSync.lua`, `UI_MemberWindow.lua`, `UI_LeaderPanel.lua`):**
+  - Automatically pauses/hides the legacy DX12 `TabardModel` viewport while dragging the window (`StartMoving()`), snaps the window to exact integer pixels on `StopMovingOrSizing()`, and cleanly refreshes (`ZeroCachedCenterXY()` + `RefreshCamera()` + `ApplyCamera()`) upon release.
+  - Added an opaque dark backing behind the 3D viewport (`alpha = 1.0`) so DX12 alpha compositing never bleeds through.
+  - Hardened 3D character drag rotation & panning: passes `SetRotation(rad, false)` (disabling interpolation fighting), clamps per-frame mouse deltas, normalizes rotation angles, checks `IsMouseButtonDown` if cursor leaves the frame, and tightens pan/zoom limits to prevent camera near-plane clipping artifacts.
+
 ## v0.5 (2026-12-07)
 
 ### Reliable 3D/2D Tabard Loading, Zero Overlapping Views & WoW: Forever 1.60.1 Hardening

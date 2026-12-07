@@ -7,12 +7,12 @@ GTV.TabardSync = TabardSync
 local activeSeeks = {}
 
 -- Runtime self-calibrated capabilities of TabardModel:CycleVariation on the live client
-local multiStepSupport = {}  -- [varIndex] = true | false | nil (untested)
+-- Strictly uses Blizzard-native delta = +1 or -1 ONLY (never |delta| > 1!) for 100% C++ TabardModel safety.
 local negStepBroken = {}     -- [varIndex] = true | nil
 local linearOrderBroken = {} -- [varIndex] = true | nil
 
-local MAX_STEPS_PER_FRAME = 10
-local MAX_WAIT_READY_SECS = 2.5
+local MAX_STEPS_PER_FRAME = 12
+local MAX_WAIT_READY_SECS = 3.0
 
 -- Exact WoW Guild Tabard FileDataID tables (verified against WoW / WoW: Forever 1.60.1):
 --   Background (var 5, 0..50):           ub  = 180061 + 2 * bg
@@ -86,6 +86,29 @@ function TabardSync:DecodeEmblem(ue)
         end
     end
     return nil, nil
+end
+
+function TabardSync:MakeRandomDesign()
+    local bg = math.random(0, 50)
+    local ub = 180061 + 2 * bg
+    local bStyle = math.random(0, 5)
+    local bCol = math.random(0, 16)
+    local ubo = 180163 + 34 * bStyle + 2 * bCol
+    local eStyle = math.random(0, 195)
+    local eCol = math.random(0, 16)
+    local ue = 180399
+    for i = 1, #EMBLEM_RUNS do
+        local r = EMBLEM_RUNS[i]
+        if eStyle >= r[1] and eStyle <= r[2] then
+            ue = r[3] + (eStyle - r[1]) * 34 + 2 * eCol
+            break
+        end
+    end
+    return {
+        ub = ub, lb = ub - 1,
+        ubo = ubo, lbo = ubo - 1,
+        ue = ue, le = ue - 1,
+    }
 end
 
 local function SafeNumber(val)
@@ -187,36 +210,72 @@ function TabardSync:CancelSeek(model)
     activeSeeks[model] = nil
 end
 
--- Diagnostic helper for /wappen status & test verification
-function TabardSync:GetSeekCapabilities()
-    return multiStepSupport, negStepBroken, linearOrderBroken
-end
-
 function TabardSync:ResetCapabilities()
-    wipe(multiStepSupport)
     wipe(negStepBroken)
     wipe(linearOrderBroken)
 end
 
 local function GetOrCreateDriver(model)
     if not model._gtvSeekDriver then
-        model._gtvSeekDriver = CreateFrame("Frame")
+        model._gtvSeekDriver = CreateFrame("Frame", nil, UIParent)
     end
     return model._gtvSeekDriver
+end
+
+-- Gentle 1-step round-trip nudge on background (var 5) across 1 frame so WoW's renderer
+-- cannot coalesce the change, forcing the 3D TabardModel to composite the tabard onto the mesh.
+local function NudgeVisualComposite(model, target)
+    if not model or not target or (model.IsVisible and not model:IsVisible()) or model._dragPaused then
+        return
+    end
+    if negStepBroken[5] then
+        return
+    end
+    local before = TabardSync:ReadModel(model)
+    if not before or not TabardSync:DesignsEqual(before, target) then
+        return
+    end
+    local snap = TabardSync:CopyDesign(target)
+    model._nudgeSeq = (model._nudgeSeq or 0) + 1
+    local myNudge = model._nudgeSeq
+    pcall(model.CycleVariation, model, 5, 1)
+    C_Timer.After(0, function()
+        if model._nudgeSeq ~= myNudge or TabardSync:IsModelSeeking(model) then
+            return
+        end
+        if model.desiredDesign and not TabardSync:DesignsEqual(model.desiredDesign, snap) then
+            return
+        end
+        if model.IsVisible and not model:IsVisible() then
+            return
+        end
+        pcall(model.CycleVariation, model, 5, -1)
+        local after = TabardSync:ReadModel(model)
+        if after and not TabardSync:DesignsEqual(after, snap) then
+            negStepBroken[5] = true
+            for _ = 1, 60 do
+                pcall(model.CycleVariation, model, 5, 1)
+                local c = TabardSync:ReadModel(model)
+                if c and c.ub == snap.ub and c.lb == snap.lb then
+                    break
+                end
+            end
+        end
+    end)
 end
 
 local function NewAxisState()
     return {
         steps = 0,
-        triedJump = false,
         stallFrames = 0,
         lastDir = 0,
         seen = {},
     }
 end
 
--- Step a single independent axis using self-calibrating multi-step jump or shortest-path ±1 stepping.
--- Returns: "DONE" | "CONTINUE" | "WAIT" | "FAILED".
+-- Step a single independent axis using strictly Blizzard-native delta = +1 or -1 ONLY!
+-- Because we decode each axis via O(1) FileDataID math, worst-case total across all 5 axes is
+-- ~60-140 gentle ±1 steps (paced at <= 12/frame -> ~80ms), NEVER 3,332 steps and NEVER |delta| > 1!
 local function StepSingleAxis(model, varIdx, cur, getIdxFn, tgtIdx, modCount, matchFn, keyFn, maxSteps, axisState)
     if matchFn(cur) then
         return "DONE"
@@ -234,35 +293,19 @@ local function StepSingleAxis(model, varIdx, cur, getIdxFn, tgtIdx, modCount, ma
     if curIdx ~= nil and tgtIdx ~= nil and not linearOrderBroken[varIdx] then
         local fwd = (tgtIdx - curIdx) % modCount
         local bwd = (curIdx - tgtIdx) % modCount
-        if multiStepSupport[varIdx] ~= false and not axisState.triedJump then
-            axisState.triedJump = true
-            local rawDiff = tgtIdx - curIdx
-            if negStepBroken[varIdx] and rawDiff < 0 then
-                rawDiff = fwd
-            end
-            if rawDiff ~= 0 then
-                delta = rawDiff
-            else
-                delta = 1
-            end
+        if negStepBroken[varIdx] or fwd <= bwd then
+            delta = 1
         else
-            if negStepBroken[varIdx] or fwd <= bwd then
-                delta = 1
-            else
-                delta = -1
-            end
+            delta = -1
         end
     else
         delta = 1
     end
 
-    -- If direction flipped after initial calibration probe (e.g. jump probed +1, shortest path is -1,
-    -- or negative delta proved broken and flipped to +1), clear visited set so crossing start isn't a false cycle.
-    local curDir = delta > 0 and 1 or -1
-    if axisState.lastDir ~= 0 and axisState.lastDir ~= curDir then
+    if axisState.lastDir ~= 0 and axisState.lastDir ~= delta then
         wipe(axisState.seen)
     end
-    axisState.lastDir = curDir
+    axisState.lastDir = delta
     axisState.seen[curKey] = true
 
     local okCall = pcall(model.CycleVariation, model, varIdx, delta)
@@ -276,9 +319,6 @@ local function StepSingleAxis(model, varIdx, cur, getIdxFn, tgtIdx, modCount, ma
     end
 
     if matchFn(after) then
-        if math.abs(delta) > 1 then
-            multiStepSupport[varIdx] = true
-        end
         return "DONE"
     end
 
@@ -296,19 +336,7 @@ local function StepSingleAxis(model, varIdx, cur, getIdxFn, tgtIdx, modCount, ma
     if curIdx ~= nil and afterIdx ~= nil then
         local movedFwd = (afterIdx - curIdx) % modCount
         local movedBwd = (curIdx - afterIdx) % modCount
-        if math.abs(delta) > 1 then
-            if delta > 0 and movedFwd == 1 then
-                multiStepSupport[varIdx] = false
-            elseif delta < 0 and movedBwd == 1 then
-                multiStepSupport[varIdx] = false
-            elseif delta < 0 and movedFwd == 1 then
-                multiStepSupport[varIdx] = false
-                negStepBroken[varIdx] = true
-            elseif delta > 0 and movedBwd == 1 then
-                multiStepSupport[varIdx] = false
-                linearOrderBroken[varIdx] = true
-            end
-        elseif delta == -1 then
+        if delta == -1 then
             if movedFwd == 1 then
                 negStepBroken[varIdx] = true
             elseif movedBwd ~= 1 and curIdx > 0 then
@@ -332,10 +360,10 @@ end
 local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState)
     local cur = TabardSync:ReadModel(model)
     if not cur then
-        return "WAIT"
+        return "WAIT", 0
     end
     if matchFn(cur) then
-        return "DONE"
+        return "DONE", 0
     end
 
     if not fbState.initialized then
@@ -348,7 +376,6 @@ local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState
         fbState.outerSeen[keyFn(cur)] = true
     end
 
-    -- Step inner axis once
     local ok = pcall(model.CycleVariation, model, innerVar, 1)
     if not ok then
         return "FAILED", 1
@@ -365,7 +392,6 @@ local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState
 
     local k = keyFn(after)
     if fbState.innerSeen[k] or fbState.innerCount >= fbState.maxInner then
-        -- Inner axis wrapped: advance outer axis by 1
         fbState.outerCount = fbState.outerCount + 1
         if fbState.outerCount > fbState.maxOuter then
             return "FAILED", 1
@@ -396,10 +422,7 @@ local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState
     return "CONTINUE", 1
 end
 
--- Seek any TabardModel to an exact 6-fileID target design.
--- Uses O(1) fileID decoding + self-calibrating multi-step or gently paced ±1 stepping
--- (5 calls total on multi-step clients, <= 10 calls/frame on 1-step clients) so the
--- WoW 3D TabardModel texture compositor is NEVER flooded or glitched!
+-- Seek any TabardModel to an exact 6-fileID target design using strictly Blizzard-native ±1 steps!
 function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
     if not model or not self:IsValidDesign(target) then
         if onDone then onDone(false) end
@@ -428,6 +451,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
         pass = 1,
         startedAt = GetTime and GetTime() or 0,
         initTried = false,
+        didAnyCycle = false,
         axisState = nil,
         fbState = nil,
         hintVar = hintVar,
@@ -443,6 +467,15 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                 job.driver:SetScript("OnUpdate", nil)
             end
             activeSeeks[model] = nil
+        end
+        if success then
+            if model._needsVisualBake or not job.didAnyCycle then
+                model._needsVisualBake = false
+                NudgeVisualComposite(model, tgt)
+            end
+            if model.ApplyCamera then
+                model:ApplyCamera()
+            end
         end
         if model == TabardModel and TabardFrame_UpdateTextures then
             pcall(TabardFrame_UpdateTextures)
@@ -467,7 +500,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
         end
 
         if model.IsVisible and not model:IsVisible() then
-            -- Model was hidden before finishing; keep desiredDesign so OnShow will resume cleanly
+            -- Paused while hidden (e.g., during window drag or GM tab); desiredDesign stays preserved
             finish(false)
             return
         end
@@ -483,7 +516,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
 
             -- PHASE 0: Wait for model to finish async unit load / tabard initialization
             if job.phase == "WAIT_READY" then
-                if model.unitLoaded == false and (now - (model.unitSetAt or job.startedAt)) < 0.12 then
+                if model.unitLoaded == false and (now - (model.unitSetAt or job.startedAt)) < 0.15 then
                     return
                 end
                 if not cur then
@@ -510,6 +543,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                     job.hintTried = true
                     local step = job.hintDelta > 0 and 1 or -1
                     pcall(model.CycleVariation, model, job.hintVar, step)
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + 1
                     cur = TabardSync:ReadModel(model)
                     if cur and TabardSync:DesignsEqual(cur, tgt) then
@@ -535,6 +569,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                         function(d) return tostring(d.ub) .. ":" .. tostring(d.lb) end,
                         80, job.axisState
                     )
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + 1
                     if res == "DONE" then
                         setPhase("BORDER_STYLE")
@@ -566,6 +601,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                             function(d) local s = TabardSync:DecodeBorder(d.ubo); return tostring(s or d.ubo) end,
                             16, job.axisState
                         )
+                        job.didAnyCycle = true
                         stepsUsed = stepsUsed + 1
                         if res == "DONE" then
                             setPhase("BORDER_COLOR")
@@ -595,6 +631,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                         function(d) return tostring(d.ubo) .. ":" .. tostring(d.lbo) end,
                         28, job.axisState
                     )
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + 1
                     if res == "DONE" then
                         setPhase("EMBLEM_COLOR")
@@ -618,6 +655,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                         function(d) return tostring(d.ubo) .. ":" .. tostring(d.lbo) end,
                         job.fbState
                     )
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + (used or 1)
                     if res == "DONE" or res == "FAILED" then
                         setPhase("EMBLEM_COLOR")
@@ -626,7 +664,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                     end
                 end
 
-            -- PHASE 3A: Emblem Color (var 2) — ALWAYS match color BEFORE style (<=17 steps instead of 3,332!)
+            -- PHASE 3A: Emblem Color (var 2) — match color BEFORE style (<= 8 steps instead of 3,332!)
             elseif job.phase == "EMBLEM_COLOR" then
                 if not cur then return end
                 if cur.ue == tgt.ue and cur.le == tgt.le then
@@ -647,6 +685,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                             function(d) local _, c = TabardSync:DecodeEmblem(d.ue); return tostring(c or d.ue) end,
                             28, job.axisState
                         )
+                        job.didAnyCycle = true
                         stepsUsed = stepsUsed + 1
                         if res == "DONE" then
                             setPhase("EMBLEM_STYLE")
@@ -675,6 +714,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                         function(d) return tostring(d.ue) .. ":" .. tostring(d.le) end,
                         280, job.axisState
                     )
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + 1
                     if res == "DONE" then
                         setPhase("VERIFY")
@@ -698,6 +738,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
                         function(d) return tostring(d.ue) .. ":" .. tostring(d.le) end,
                         job.fbState
                     )
+                    job.didAnyCycle = true
                     stepsUsed = stepsUsed + (used or 1)
                     if res == "DONE" or res == "FAILED" then
                         setPhase("VERIFY")
@@ -725,10 +766,8 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
         end
     end
 
-    -- Try immediate first-frame budget (completes in 1 frame / 0ms on multi-step clients!)
     runFrameBudget()
 
-    -- If still active, continue gently on subsequent frames via reused driver frame
     if activeSeeks[model] == job then
         job.driver:SetScript("OnUpdate", runFrameBudget)
     end
@@ -748,7 +787,6 @@ function TabardSync:Create2DPreview(parent, width, height)
     local upperH = math.floor(height * (119 / 193) + 0.5)
     local lowerH = height - upperH
 
-    -- Subtle dark backing so transparent edges look sharp
     local backdrop = frame:CreateTexture(nil, "BACKGROUND")
     backdrop:SetAllPoints()
     backdrop:SetColorTexture(0.05, 0.05, 0.07, 0.55)
@@ -824,13 +862,19 @@ function TabardSync:Create2DPreview(parent, width, height)
     return frame
 end
 
--- Helper to configure a standalone interactive 3D TabardModel
--- Fixes Blizzard's hardcoded TabardFrame lower-left camera offset, enlarges the character,
--- preserves desiredDesign cleanly across OnShow/OnModelLoaded/UNIT_MODEL_CHANGED,
--- and adds smooth Left-Drag rotate, Right-Drag pan, Mouse-Wheel zoom, and a Reset button.
+-- Helper to configure a standalone interactive 3D TabardModel.
+-- Fixes Blizzard's TabardFrame camera offset, guarantees the tabard composites onto the
+-- 3D character mesh after SetUnit/OnModelLoaded, and prevents DX12 fast-drag viewport artifacts.
 function TabardSync:Create3DModel(parent, width, height)
+    -- Opaque backing frame behind the 3D viewport prevents DX12 alpha bleed / trailing artifacts
+    local backing = parent:CreateTexture(nil, "BACKGROUND")
+    backing:SetColorTexture(0.03, 0.04, 0.06, 1.0)
+
     local model = CreateFrame("TabardModel", nil, parent)
     model:SetSize(width or 260, height or 280)
+    backing:SetPoint("TOPLEFT", model, "TOPLEFT", 0, 0)
+    backing:SetPoint("BOTTOMRIGHT", model, "BOTTOMRIGHT", 0, 0)
+
     if model.SetKeepModelOnHide then
         pcall(model.SetKeepModelOnHide, model, true)
     end
@@ -849,9 +893,20 @@ function TabardSync:Create3DModel(parent, width, height)
     model.unitSetAt = 0
     model.desiredDesign = nil
     model.reloadSeq = 0
+    model._needsVisualBake = true
+    model._dragPaused = false
 
-    -- Single unified transform: SetPosition(zoomX, panY, panZ) handles BOTH zoom and pan
-    -- without fighting SetPortraitZoom or SetCamDistanceScale!
+    local function safeSetRotation(rad)
+        if not model.SetRotation then
+            return
+        end
+        -- Pass animate=false to prevent 12.x animation interpolation artifacts during fast drag!
+        local ok = pcall(model.SetRotation, model, rad or 0, false)
+        if not ok then
+            pcall(model.SetRotation, model, rad or 0)
+        end
+    end
+
     local function applyPositionOnly()
         if not model:IsVisible() then
             return
@@ -866,9 +921,7 @@ function TabardSync:Create3DModel(parent, width, height)
             return
         end
         applyPositionOnly()
-        if model.SetRotation then
-            pcall(model.SetRotation, model, model.rotation or 0)
-        end
+        safeSetRotation(model.rotation or 0)
     end
 
     local function calibrateAndApply()
@@ -877,7 +930,6 @@ function TabardSync:Create3DModel(parent, width, height)
         end
         if not model.cameraCalibrated then
             model.cameraCalibrated = true
-            -- Reset portrait zoom & camera distance scale ONCE at init so SetPosition owns zoom+pan cleanly
             if model.SetPortraitZoom then
                 pcall(model.SetPortraitZoom, model, 0)
             end
@@ -901,7 +953,7 @@ function TabardSync:Create3DModel(parent, width, height)
     end
 
     local function restoreDesiredIfNeeded()
-        if not model:IsVisible() then
+        if not model:IsVisible() or model._dragPaused then
             return
         end
         if not model.desiredDesign or not TabardSync:IsValidDesign(model.desiredDesign) then
@@ -913,33 +965,39 @@ function TabardSync:Create3DModel(parent, width, height)
         local cur = TabardSync:ReadModel(model)
         if not cur or not TabardSync:DesignsEqual(cur, model.desiredDesign) then
             TabardSync:SeekModel(model, model.desiredDesign, 0, 0)
+        elseif model._needsVisualBake then
+            model._needsVisualBake = false
+            NudgeVisualComposite(model, model.desiredDesign)
         end
     end
 
     local function ensureUnit(forceRefresh)
-        if not model:IsVisible() then
+        if not model:IsVisible() or model._dragPaused then
             return
         end
-        if forceRefresh or not model.unitInitialized then
+        local now = GetTime and GetTime() or 0
+        local stuckUnloaded = (model.unitInitialized and not model.unitLoaded and (now - (model.unitSetAt or 0)) > 0.6)
+        if forceRefresh or not model.unitInitialized or stuckUnloaded then
             model.unitInitialized = true
             model.unitLoaded = false
-            model.unitSetAt = GetTime and GetTime() or 0
+            model.unitSetAt = now
+            model._needsVisualBake = true
             model.reloadSeq = (model.reloadSeq or 0) + 1
             local seq = model.reloadSeq
 
-            local okSet = pcall(model.SetUnit, model, "player", false)
-            if not okSet then
-                pcall(model.SetUnit, model, "player")
-            end
+            -- Use exact Blizzard TabardFrame.lua 1-argument SetUnit("player") + InitializeTabardColors()!
+            pcall(model.SetUnit, model, "player")
             pcall(model.InitializeTabardColors, model)
             model.initialized = true
             calibrateAndApply()
 
-            C_Timer.After(0.15, function()
-                if not model:IsVisible() or model.reloadSeq ~= seq then
+            C_Timer.After(0.18, function()
+                if not model:IsVisible() or model._dragPaused or model.reloadSeq ~= seq then
                     return
                 end
-                model.unitLoaded = true
+                if not model.unitLoaded then
+                    model.unitLoaded = true
+                end
                 applyCamera()
                 restoreDesiredIfNeeded()
             end)
@@ -947,7 +1005,7 @@ function TabardSync:Create3DModel(parent, width, height)
     end
 
     local function forceReloadModel(preserveDesign)
-        if not model:IsVisible() then
+        if not model:IsVisible() or model._dragPaused then
             return
         end
         local target = preserveDesign
@@ -971,25 +1029,78 @@ function TabardSync:Create3DModel(parent, width, height)
         forceReloadModel(preserveDesign)
     end
 
+    -- Pause / resume the 3D viewport while the parent window is actively dragged across the screen.
+    -- Completely eliminates DX12 render-target trailing/tearing artifacts when shaking the window fast!
+    function model:SetWindowDragging(isDragging)
+        if isDragging then
+            if not self._dragPaused then
+                self._dragPaused = true
+                self._wasShownBeforeDrag = self:IsShown()
+                if self._wasShownBeforeDrag then
+                    self:Hide()
+                end
+            end
+        else
+            if self._dragPaused then
+                self._dragPaused = false
+                if self._wasShownBeforeDrag then
+                    self:Show()
+                    if self.ZeroCachedCenterXY then
+                        pcall(self.ZeroCachedCenterXY, self)
+                    end
+                    if self.RefreshCamera then
+                        pcall(self.RefreshCamera, self)
+                    end
+                    applyCamera()
+                    C_Timer.After(0.03, function()
+                        if self:IsVisible() and not self._dragPaused then
+                            applyCamera()
+                            restoreDesiredIfNeeded()
+                        end
+                    end)
+                end
+            end
+        end
+    end
+
     model:SetScript("OnShow", function()
+        if model._dragPaused then
+            return
+        end
         ensureUnit(false)
         applyCamera()
-        C_Timer.After(0.05, function()
-            if model:IsVisible() then
+        C_Timer.After(0.06, function()
+            if model:IsVisible() and not model._dragPaused then
                 applyCamera()
                 restoreDesiredIfNeeded()
             end
         end)
     end)
 
+    model:SetScript("OnHide", function()
+        if not model._dragPaused then
+            -- If hidden before async SetUnit finished loading, allow a fresh SetUnit on next OnShow!
+            if not model.unitLoaded then
+                model.unitInitialized = false
+            end
+        end
+    end)
+
     model:SetScript("OnModelLoaded", function()
         model.unitLoaded = true
+        model._needsVisualBake = true
         if not model.initialized then
             pcall(model.InitializeTabardColors, model)
             model.initialized = true
         end
         applyCamera()
-        restoreDesiredIfNeeded()
+        -- Wait 1 tiny beat so WoW finishes attaching the base character textures, then apply/rebake tabard!
+        C_Timer.After(0.02, function()
+            if model:IsVisible() and not model._dragPaused then
+                applyCamera()
+                restoreDesiredIfNeeded()
+            end
+        end)
     end)
 
     model:RegisterEvent("UNIT_MODEL_CHANGED")
@@ -999,8 +1110,7 @@ function TabardSync:Create3DModel(parent, width, height)
         if event == "UNIT_MODEL_CHANGED" and unit and unit ~= "player" then
             return
         end
-        if model:IsVisible() then
-            -- Always preserve desiredDesign (NEVER snapshot a half-seeked intermediate model state!)
+        if model:IsVisible() and not model._dragPaused then
             local target = model.desiredDesign
             if not target and not TabardSync:IsModelSeeking(model) then
                 target = TabardSync:ReadModel(model)
@@ -1015,6 +1125,7 @@ function TabardSync:Create3DModel(parent, width, height)
 
     local dragMode = nil -- "ROTATE" | "PAN"
     local lastX, lastY = 0, 0
+    local TWO_PI = math.pi * 2
 
     model:SetScript("OnMouseDown", function(_, button)
         lastX, lastY = GetCursorPosition()
@@ -1029,8 +1140,12 @@ function TabardSync:Create3DModel(parent, width, height)
         dragMode = nil
     end)
 
+    model:HookScript("OnHide", function()
+        dragMode = nil
+    end)
+
     model:SetScript("OnMouseWheel", function(_, delta)
-        model.zoomX = math.max(-0.80, math.min(2.40, (model.zoomX or 0.85) + delta * 0.22))
+        model.zoomX = math.max(-0.60, math.min(1.65, (model.zoomX or 0.85) + delta * 0.20))
         applyPositionOnly()
     end)
 
@@ -1038,21 +1153,29 @@ function TabardSync:Create3DModel(parent, width, height)
         if not dragMode then
             return
         end
-        local x, y = GetCursorPosition()
-        local dx = x - lastX
-        local dy = y - lastY
-        lastX, lastY = x, y
-        if dragMode == "ROTATE" then
-            model.rotation = (model.rotation or 0) + (dx * 0.015)
-            if model.SetRotation then
-                pcall(model.SetRotation, model, model.rotation)
+        if IsMouseButtonDown then
+            if (dragMode == "ROTATE" and not IsMouseButtonDown("LeftButton"))
+                or (dragMode == "PAN" and not IsMouseButtonDown("RightButton")) then
+                dragMode = nil
+                return
             end
+        end
+        local x, y = GetCursorPosition()
+        local dx = math.max(-80, math.min(80, x - lastX))
+        local dy = math.max(-80, math.min(80, y - lastY))
+        lastX, lastY = x, y
+        if dx == 0 and dy == 0 then
+            return
+        end
+        if dragMode == "ROTATE" then
+            model.rotation = ((model.rotation or 0) + (dx * 0.014)) % TWO_PI
+            safeSetRotation(model.rotation)
         elseif dragMode == "PAN" then
             local effScale = (UIParent and UIParent.GetEffectiveScale and UIParent:GetEffectiveScale()) or 1
             local zoomDamp = math.max(0.35, 1.0 - ((model.zoomX or 0) * 0.22))
-            local factor = (0.0045 * zoomDamp) / effScale
-            model.panY = math.max(-1.6, math.min(1.6, (model.panY or 0) + dx * factor))
-            model.panZ = math.max(-1.4, math.min(1.4, (model.panZ or 0) + dy * factor))
+            local factor = (0.0040 * zoomDamp) / effScale
+            model.panY = math.max(-0.85, math.min(0.85, (model.panY or 0) + dx * factor))
+            model.panZ = math.max(-0.75, math.min(0.75, (model.panZ or 0) + dy * factor))
             applyPositionOnly()
         end
     end)
@@ -1065,10 +1188,8 @@ function TabardSync:Create3DModel(parent, width, height)
     rotLeft:SetPushedTexture("Interface\\Buttons\\UI-RotationLeft-Button-Down")
     rotLeft:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Round", "ADD")
     rotLeft:SetScript("OnClick", function()
-        model.rotation = (model.rotation or 0) - 0.55
-        if model.SetRotation then
-            pcall(model.SetRotation, model, model.rotation)
-        end
+        model.rotation = ((model.rotation or 0) - 0.55) % TWO_PI
+        safeSetRotation(model.rotation)
     end)
 
     local rotRight = CreateFrame("Button", nil, model)
@@ -1078,10 +1199,8 @@ function TabardSync:Create3DModel(parent, width, height)
     rotRight:SetPushedTexture("Interface\\Buttons\\UI-RotationRight-Button-Down")
     rotRight:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Round", "ADD")
     rotRight:SetScript("OnClick", function()
-        model.rotation = (model.rotation or 0) + 0.55
-        if model.SetRotation then
-            pcall(model.SetRotation, model, model.rotation)
-        end
+        model.rotation = ((model.rotation or 0) + 0.55) % TWO_PI
+        safeSetRotation(model.rotation)
     end)
 
     local resetCam = CreateFrame("Button", nil, model, "UIPanelButtonTemplate")

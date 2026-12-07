@@ -427,7 +427,11 @@ local function EnsureWindow()
     end
     f:EnableMouse(true)
     f:Hide()
-    GTV:AttachDrag(f)
+    GTV:AttachDrag(f, nil, function(dragging)
+        if f.model and f.model.SetWindowDragging then
+            f.model:SetWindowDragging(dragging)
+        end
+    end)
 
     if UISpecialFrames then
         table.insert(UISpecialFrames, "GuildTabardVoteMemberWindow")
@@ -565,13 +569,14 @@ local function EnsureWindow()
     toastText:SetJustifyH("CENTER")
     f.toastText = toastText
 
-    -- LEFT STAGE: 3D TabardModel + 2D Flat Preview
+    -- LEFT STAGE: 3D TabardModel + 2D Flat Preview (starts hidden so opening GM tab never triggers an aborted model load!)
     local stage = GTV:CreateBackdropFrame(f, nil, {
-        bgColor = { 0.04, 0.05, 0.08, 0.92 },
+        bgColor = { 0.04, 0.05, 0.08, 1.0 },
         borderColor = { 0.45, 0.38, 0.22, 0.85 },
     })
     stage:SetSize(454, 294)
     stage:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -80)
+    stage:Hide()
     f.stage = stage
 
     local model = GTV.TabardSync:Create3DModel(stage, 308, 264)
@@ -852,26 +857,11 @@ local function EnsureWindow()
     randBtn:SetText(GTV.L.BTN_RANDOM)
     randBtn:SetScript("OnClick", function()
         GTV:PlaySound("GS_CHARACTER_CREATION_LOOK", 823)
-        GTV.TabardSync:CancelSeek(f.model)
-        seekSeq = seekSeq + 1
-        f.syncHint:Hide()
         selectedDesignId = nil
         previewLabel = nil
         UpdateBanner()
-
-        f.model:EnsureReady(false)
-        -- Single jump per axis (5 calls total instead of 90+ calls!) to keep 3D compositor crisp
-        local ranges = { 195, 16, 5, 16, 50 }
-        for v = 1, 5 do
-            local step = math.random(1, ranges[v])
-            pcall(f.model.CycleVariation, f.model, v, step)
-        end
-        local d = GTV.TabardSync:ReadModel(f.model)
-        if d then
-            currentDesign = GTV.TabardSync:CopyDesign(d)
-            f.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
-            f.preview2D:SetDesign(d)
-        end
+        local randDesign = GTV.TabardSync:MakeRandomDesign()
+        DisplayDesign(randDesign, nil, 0, 0)
         UI_MemberWindow:Refresh()
     end)
 
@@ -941,11 +931,12 @@ local function EnsureWindow()
     -- RIGHT COLUMN: UNIFIED GUILD DESIGNS BOARD / SAVED DESIGNS
     -- =====================================================================
     local rightPanel = GTV:CreateBackdropFrame(f, nil, {
-        bgColor = { 0.05, 0.06, 0.09, 0.92 },
+        bgColor = { 0.05, 0.06, 0.09, 0.96 },
         borderColor = { 0.45, 0.38, 0.22, 0.85 },
     })
     rightPanel:SetSize(294, 432)
     rightPanel:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -80)
+    rightPanel:Hide()
     f.rightPanel = rightPanel
 
     local rightTitle = rightPanel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
@@ -1418,11 +1409,22 @@ end
 function UI_MemberWindow:OpenTab(tabName, explicitEntry)
     local f = EnsureWindow()
     self:PositionWindow(false)
+    -- Pre-set pane visibility BEFORE f:Show() so opening GM tab NEVER triggers an aborted 1-tick 3D model load!
+    local targetTab = tabName or "DESIGN"
+    if targetTab == "GM" and not GTV:CanSeeLeaderVotes() then
+        targetTab = "DESIGN"
+    end
+    local isGMTab = (targetTab == "GM")
+    f.stage:SetShown(not isGMTab)
+    f.rightPanel:SetShown(not isGMTab)
+    if f.gmPane then
+        f.gmPane:SetShown(isGMTab)
+    end
     f:Show()
     if f.Raise then
         f:Raise()
     end
-    SetActiveTab(tabName or "DESIGN", explicitEntry)
+    SetActiveTab(targetTab, explicitEntry)
 end
 
 function UI_MemberWindow:OpenLive()
