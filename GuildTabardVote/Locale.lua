@@ -27,6 +27,8 @@ local EN = {
     LEADER_TAB_TIMED = "Timed Poll",
     LEADER_TAB_SAVED = "Saved",
     BTN_LEADER_PANEL = "Leader Panel",
+    BTN_MAIN_WINDOW = "Main Window",
+    BTN_VIEW_3D = "View 3D",
     TAB_GM_MENU = "GM Results",
     GM_MENU_TITLE = "Guild Master — Anonymous Vote Results",
     GM_MENU_SUBTITLE = "Only visible to the Guild Master. All votes are 100% anonymous (no voter names).",
@@ -56,6 +58,7 @@ local EN = {
     STATUS_ENDED = "%s closed the live tabard session.",
     STATUS_ABSTAINED_HINT = "You abstained from the vote. You can change your mind anytime with |cff00ff00/wappen|r.",
     STATUS_PREVIEWING_SUGG = "|cff66ccffSelected: %s|r",
+    STATUS_LOADED_SAVED = "|cff66ccffLoaded: %s|r",
 
     -- Anonymous Voting
     VOTE_UP = "Thumbs Up",
@@ -185,6 +188,7 @@ local EN = {
     LABEL_2D_PREVIEW = "2D Preview",
     ROTATE_HINT = "Drag: Rotate  |  Wheel: Zoom  |  Right-Drag: Move",
     BTN_RESET_CAM = "Reset",
+    BTN_RESET_3D_TIP = "Reset camera and reload 3D tabard preview.",
 
     -- Slash Commands & Compartment
     COMPARTMENT_TIP_1 = "Click to open GuildTabardVote.",
@@ -232,6 +236,8 @@ local DE = {
     LEADER_TAB_TIMED = "Zeit-Wahl",
     LEADER_TAB_SAVED = "Gespeichert",
     BTN_LEADER_PANEL = "Leiter-Panel",
+    BTN_MAIN_WINDOW = "Hauptfenster",
+    BTN_VIEW_3D = "3D ansehen",
     TAB_GM_MENU = "GM-Auswertung",
     GM_MENU_TITLE = "Gildenmeister — Anonyme Abstimmungs-Auswertung",
     GM_MENU_SUBTITLE = "Nur für den Gildenmeister sichtbar. Alle Stimmen sind 100 % anonym (ohne Spielernamen).",
@@ -261,6 +267,7 @@ local DE = {
     STATUS_ENDED = "%s hat die Live-Sitzung beendet.",
     STATUS_ABSTAINED_HINT = "Du hast dich enthalten. Du kannst dich jederzeit über |cff00ff00/wappen|r umentscheiden.",
     STATUS_PREVIEWING_SUGG = "|cff66ccffAusgewählt: %s|r",
+    STATUS_LOADED_SAVED = "|cff66ccffGeladen: %s|r",
 
     -- Anonymous Voting
     VOTE_UP = "Daumen hoch",
@@ -390,6 +397,7 @@ local DE = {
     LABEL_2D_PREVIEW = "2D-Vorschau",
     ROTATE_HINT = "Ziehen: Drehen  |  Rad: Zoom  |  Rechtsklick: Schieben",
     BTN_RESET_CAM = "Reset",
+    BTN_RESET_3D_TIP = "Kamera zurücksetzen und 3D-Wappenvorschau neu laden.",
 
     -- Slash Commands & Compartment
     COMPARTMENT_TIP_1 = "Klicken zum Öffnen von GuildTabardVote.",

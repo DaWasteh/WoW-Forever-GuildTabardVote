@@ -6,6 +6,95 @@ GTV.TabardSync = TabardSync
 -- Active async seek jobs keyed by model frame
 local activeSeeks = {}
 
+-- Runtime self-calibrated capabilities of TabardModel:CycleVariation on the live client
+local multiStepSupport = {}  -- [varIndex] = true | false | nil (untested)
+local negStepBroken = {}     -- [varIndex] = true | nil
+local linearOrderBroken = {} -- [varIndex] = true | nil
+
+local MAX_STEPS_PER_FRAME = 10
+local MAX_WAIT_READY_SECS = 2.5
+
+-- Exact WoW Guild Tabard FileDataID tables (verified against WoW / WoW: Forever 1.60.1):
+--   Background (var 5, 0..50):           ub  = 180061 + 2 * bg
+--   Border     (var 3=0..5, var 4=0..16): ubo = 180163 + 34 * style + 2 * color
+--   Border     (var 3=6..9, var 4=0..3):  ubo = 180367 + 8 * (style - 6) + 2 * color
+--   Emblem     (var 1=0..195, var 2=0..16): ue = runBase + 34 * (style - runStart) + 2 * color
+local EMBLEM_RUNS = {
+    {   0,   9, 180399 },
+    {  10,  10, 181079 },
+    {  11,  11, 181453 },
+    {  12,  12, 181827 },
+    {  13,  13, 182201 },
+    {  14,  14, 182575 },
+    {  15,  15, 182949 },
+    {  16,  99, 183323 },
+    { 100, 109, 180739 },
+    { 110, 119, 181113 },
+    { 120, 129, 181487 },
+    { 130, 139, 181861 },
+    { 140, 149, 182235 },
+    { 150, 159, 182609 },
+    { 160, 169, 182983 },
+    { 170, 187, 465225 },
+    { 188, 195, 467280 },
+}
+
+function TabardSync:DecodeBackground(ub)
+    ub = tonumber(ub) or 0
+    if ub >= 180061 and ub <= 180161 and ((ub - 180061) % 2) == 0 then
+        return (ub - 180061) / 2
+    end
+    return nil
+end
+
+function TabardSync:DecodeBorder(ubo)
+    ubo = tonumber(ubo) or 0
+    if ubo >= 180163 and ubo <= 180365 and ((ubo - 180163) % 2) == 0 then
+        local off = ubo - 180163
+        local style = math.floor(off / 34)
+        local color = math.floor((off % 34) / 2)
+        if style >= 0 and style <= 5 and color >= 0 and color <= 16 then
+            return style, color
+        end
+    elseif ubo >= 180367 and ubo <= 180397 and ((ubo - 180367) % 2) == 0 then
+        local off = ubo - 180367
+        local style = 6 + math.floor(off / 8)
+        local color = math.floor((off % 8) / 2)
+        if style >= 6 and style <= 9 and color >= 0 and color <= 3 then
+            return style, color
+        end
+    end
+    return nil, nil
+end
+
+function TabardSync:DecodeEmblem(ue)
+    ue = tonumber(ue) or 0
+    if ue <= 0 then
+        return nil, nil
+    end
+    for i = 1, #EMBLEM_RUNS do
+        local r = EMBLEM_RUNS[i]
+        local base = r[3]
+        local maxId = base + (r[2] - r[1]) * 34 + 32
+        if ue >= base and ue <= maxId and ((ue - base) % 2) == 0 then
+            local off = ue - base
+            local style = r[1] + math.floor(off / 34)
+            local color = math.floor((off % 34) / 2)
+            if color >= 0 and color <= 16 then
+                return style, color
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function SafeNumber(val)
+    if issecretvalue and issecretvalue(val) then
+        return 0
+    end
+    return tonumber(val) or 0
+end
+
 -- Safe helper to read the 6 defining tabard fileIDs from any TabardModel
 function TabardSync:ReadModel(model)
     if not model then
@@ -21,12 +110,12 @@ function TabardSync:ReadModel(model)
     if not (ok1 and ok2 and ok3 and ok4 and ok5 and ok6) then
         return nil
     end
-    ub = tonumber(ub) or 0
-    lb = tonumber(lb) or 0
-    ubo = tonumber(ubo) or 0
-    lbo = tonumber(lbo) or 0
-    ue = tonumber(ue) or 0
-    le = tonumber(le) or 0
+    ub = SafeNumber(ub)
+    lb = SafeNumber(lb)
+    ubo = SafeNumber(ubo)
+    lbo = SafeNumber(lbo)
+    ue = SafeNumber(ue)
+    le = SafeNumber(le)
 
     if ub == 0 and ubo == 0 and ue == 0 then
         return nil
@@ -46,12 +135,22 @@ function TabardSync:DesignsEqual(a, b)
     if not a or not b then
         return false
     end
-    return a.ub == b.ub
-        and a.lb == b.lb
-        and a.ubo == b.ubo
-        and a.lbo == b.lbo
-        and a.ue == b.ue
-        and a.le == b.le
+    return (tonumber(a.ub) or 0) == (tonumber(b.ub) or 0)
+        and (tonumber(a.lb) or 0) == (tonumber(b.lb) or 0)
+        and (tonumber(a.ubo) or 0) == (tonumber(b.ubo) or 0)
+        and (tonumber(a.lbo) or 0) == (tonumber(b.lbo) or 0)
+        and (tonumber(a.ue) or 0) == (tonumber(b.ue) or 0)
+        and (tonumber(a.le) or 0) == (tonumber(b.le) or 0)
+end
+
+function TabardSync:IsValidDesign(d)
+    if not d then
+        return false
+    end
+    local ub = tonumber(d.ub) or 0
+    local ubo = tonumber(d.ubo) or 0
+    local ue = tonumber(d.ue) or 0
+    return ub > 0 or ubo > 0 or ue > 0
 end
 
 function TabardSync:CopyDesign(d)
@@ -72,6 +171,14 @@ function TabardSync:IsModelSeeking(model)
     return activeSeeks[model] ~= nil
 end
 
+function TabardSync:GetSeekTarget(model)
+    local job = activeSeeks[model]
+    if job and job.target then
+        return job.target
+    end
+    return model and model.desiredDesign or nil
+end
+
 function TabardSync:CancelSeek(model)
     local job = activeSeeks[model]
     if job and job.driver then
@@ -80,135 +187,253 @@ function TabardSync:CancelSeek(model)
     activeSeeks[model] = nil
 end
 
--- Fast synchronous match for Background (var 5, ~51 colors)
-local function MatchBackground(model, target)
-    local cur = TabardSync:ReadModel(model)
-    if not cur then
-        return false
-    end
-    if cur.ub == target.ub and cur.lb == target.lb then
-        return true
-    end
-    local startUb, startLb = cur.ub, cur.lb
-    for i = 1, 80 do
-        model:CycleVariation(5, 1)
-        cur = TabardSync:ReadModel(model)
-        if not cur then
-            return false
-        end
-        if cur.ub == target.ub and cur.lb == target.lb then
-            return true
-        end
-        if i > 1 and cur.ub == startUb and cur.lb == startLb then
-            break
-        end
-    end
-    return false
+-- Diagnostic helper for /wappen status & test verification
+function TabardSync:GetSeekCapabilities()
+    return multiStepSupport, negStepBroken, linearOrderBroken
 end
 
--- Fast synchronous match for Border style (var 3, ~6 styles) & Border color (var 4, ~17 colors)
-local function MatchBorder(model, target)
-    local cur = TabardSync:ReadModel(model)
-    if not cur then
-        return false
-    end
-    if cur.ubo == target.ubo and cur.lbo == target.lbo then
-        return true
-    end
-
-    local startStyleUbo, startStyleLbo = cur.ubo, cur.lbo
-    for s = 1, 14 do
-        local startColUbo, startColLbo = cur.ubo, cur.lbo
-        for c = 1, 28 do
-            if cur.ubo == target.ubo and cur.lbo == target.lbo then
-                return true
-            end
-            model:CycleVariation(4, 1)
-            cur = TabardSync:ReadModel(model)
-            if not cur then
-                return false
-            end
-            if cur.ubo == target.ubo and cur.lbo == target.lbo then
-                return true
-            end
-            if c > 1 and cur.ubo == startColUbo and cur.lbo == startColLbo then
-                break
-            end
-        end
-        model:CycleVariation(3, 1)
-        cur = TabardSync:ReadModel(model)
-        if not cur then
-            return false
-        end
-        if cur.ubo == target.ubo and cur.lbo == target.lbo then
-            return true
-        end
-        if s > 1 and cur.ubo == startStyleUbo and cur.lbo == startStyleLbo then
-            break
-        end
-    end
-    return false
+function TabardSync:ResetCapabilities()
+    wipe(multiStepSupport)
+    wipe(negStepBroken)
+    wipe(linearOrderBroken)
 end
 
--- Fast 1-axis check for Emblem color (var 2) or Emblem style (var 1)
-local function TryFastEmblemMatch(model, target)
+local function GetOrCreateDriver(model)
+    if not model._gtvSeekDriver then
+        model._gtvSeekDriver = CreateFrame("Frame")
+    end
+    return model._gtvSeekDriver
+end
+
+local function NewAxisState()
+    return {
+        steps = 0,
+        triedJump = false,
+        stallFrames = 0,
+        lastDir = 0,
+        seen = {},
+    }
+end
+
+-- Step a single independent axis using self-calibrating multi-step jump or shortest-path ±1 stepping.
+-- Returns: "DONE" | "CONTINUE" | "WAIT" | "FAILED".
+local function StepSingleAxis(model, varIdx, cur, getIdxFn, tgtIdx, modCount, matchFn, keyFn, maxSteps, axisState)
+    if matchFn(cur) then
+        return "DONE"
+    end
+
+    local curKey = keyFn(cur)
+    axisState.steps = axisState.steps + 1
+    if axisState.steps > maxSteps then
+        return "FAILED"
+    end
+
+    local curIdx = getIdxFn(cur)
+    local delta = 1
+
+    if curIdx ~= nil and tgtIdx ~= nil and not linearOrderBroken[varIdx] then
+        local fwd = (tgtIdx - curIdx) % modCount
+        local bwd = (curIdx - tgtIdx) % modCount
+        if multiStepSupport[varIdx] ~= false and not axisState.triedJump then
+            axisState.triedJump = true
+            local rawDiff = tgtIdx - curIdx
+            if negStepBroken[varIdx] and rawDiff < 0 then
+                rawDiff = fwd
+            end
+            if rawDiff ~= 0 then
+                delta = rawDiff
+            else
+                delta = 1
+            end
+        else
+            if negStepBroken[varIdx] or fwd <= bwd then
+                delta = 1
+            else
+                delta = -1
+            end
+        end
+    else
+        delta = 1
+    end
+
+    -- If direction flipped after initial calibration probe (e.g. jump probed +1, shortest path is -1,
+    -- or negative delta proved broken and flipped to +1), clear visited set so crossing start isn't a false cycle.
+    local curDir = delta > 0 and 1 or -1
+    if axisState.lastDir ~= 0 and axisState.lastDir ~= curDir then
+        wipe(axisState.seen)
+    end
+    axisState.lastDir = curDir
+    axisState.seen[curKey] = true
+
+    local okCall = pcall(model.CycleVariation, model, varIdx, delta)
+    if not okCall then
+        return "FAILED"
+    end
+
+    local after = TabardSync:ReadModel(model)
+    if not after then
+        return "WAIT"
+    end
+
+    if matchFn(after) then
+        if math.abs(delta) > 1 then
+            multiStepSupport[varIdx] = true
+        end
+        return "DONE"
+    end
+
+    local afterKey = keyFn(after)
+    if afterKey == curKey then
+        axisState.stallFrames = (axisState.stallFrames or 0) + 1
+        if axisState.stallFrames >= 6 then
+            return "FAILED"
+        end
+        return "WAIT"
+    end
+    axisState.stallFrames = 0
+
+    local afterIdx = getIdxFn(after)
+    if curIdx ~= nil and afterIdx ~= nil then
+        local movedFwd = (afterIdx - curIdx) % modCount
+        local movedBwd = (curIdx - afterIdx) % modCount
+        if math.abs(delta) > 1 then
+            if delta > 0 and movedFwd == 1 then
+                multiStepSupport[varIdx] = false
+            elseif delta < 0 and movedBwd == 1 then
+                multiStepSupport[varIdx] = false
+            elseif delta < 0 and movedFwd == 1 then
+                multiStepSupport[varIdx] = false
+                negStepBroken[varIdx] = true
+            elseif delta > 0 and movedBwd == 1 then
+                multiStepSupport[varIdx] = false
+                linearOrderBroken[varIdx] = true
+            end
+        elseif delta == -1 then
+            if movedFwd == 1 then
+                negStepBroken[varIdx] = true
+            elseif movedBwd ~= 1 and curIdx > 0 then
+                linearOrderBroken[varIdx] = true
+            end
+        elseif delta == 1 then
+            if movedFwd ~= 1 and afterIdx ~= 0 then
+                linearOrderBroken[varIdx] = true
+            end
+        end
+    end
+
+    if axisState.seen[afterKey] then
+        return "FAILED"
+    end
+
+    return "CONTINUE"
+end
+
+-- Paced 2D fallback (only used if a design contains custom/unknown fileIDs outside our 196-emblem table)
+local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState)
     local cur = TabardSync:ReadModel(model)
     if not cur then
-        return false
+        return "WAIT"
     end
-    if cur.ue == target.ue and cur.le == target.le then
-        return true
-    end
-
-    -- 1. Try color-only change (max ~24 steps)
-    local startUe, startLe = cur.ue, cur.le
-    for i = 1, 28 do
-        model:CycleVariation(2, 1)
-        cur = TabardSync:ReadModel(model)
-        if not cur then
-            return false
-        end
-        if cur.ue == target.ue and cur.le == target.le then
-            return true
-        end
-        if i > 1 and cur.ue == startUe and cur.le == startLe then
-            break
-        end
+    if matchFn(cur) then
+        return "DONE"
     end
 
-    -- 2. Try style-only change at current color (max ~240 steps)
-    startUe, startLe = cur.ue, cur.le
-    for i = 1, 260 do
-        model:CycleVariation(1, 1)
-        cur = TabardSync:ReadModel(model)
-        if not cur then
-            return false
-        end
-        if cur.ue == target.ue and cur.le == target.le then
-            return true
-        end
-        if i > 1 and cur.ue == startUe and cur.le == startLe then
-            break
-        end
+    if not fbState.initialized then
+        fbState.initialized = true
+        fbState.outerCount = 0
+        fbState.innerCount = 0
+        fbState.innerSeen = {}
+        fbState.outerSeen = {}
+        fbState.innerSeen[keyFn(cur)] = true
+        fbState.outerSeen[keyFn(cur)] = true
     end
 
-    return false
+    -- Step inner axis once
+    local ok = pcall(model.CycleVariation, model, innerVar, 1)
+    if not ok then
+        return "FAILED", 1
+    end
+    fbState.innerCount = fbState.innerCount + 1
+
+    local after = TabardSync:ReadModel(model)
+    if not after then
+        return "WAIT", 1
+    end
+    if matchFn(after) then
+        return "DONE", 1
+    end
+
+    local k = keyFn(after)
+    if fbState.innerSeen[k] or fbState.innerCount >= fbState.maxInner then
+        -- Inner axis wrapped: advance outer axis by 1
+        fbState.outerCount = fbState.outerCount + 1
+        if fbState.outerCount > fbState.maxOuter then
+            return "FAILED", 1
+        end
+        local okOuter = pcall(model.CycleVariation, model, outerVar, 1)
+        if not okOuter then
+            return "FAILED", 2
+        end
+        local afterOuter = TabardSync:ReadModel(model)
+        if not afterOuter then
+            return "WAIT", 2
+        end
+        if matchFn(afterOuter) then
+            return "DONE", 2
+        end
+        local okKey = keyFn(afterOuter)
+        if fbState.outerSeen[okKey] then
+            return "FAILED", 2
+        end
+        fbState.outerSeen[okKey] = true
+        fbState.innerSeen = { [okKey] = true }
+        fbState.innerCount = 0
+        return "CONTINUE", 2
+    else
+        fbState.innerSeen[k] = true
+    end
+
+    return "CONTINUE", 1
 end
 
 -- Seek any TabardModel to an exact 6-fileID target design.
--- Instant (1 call) on live arrow clicks; zero-stutter multi-frame async fallback for full jumps!
+-- Uses O(1) fileID decoding + self-calibrating multi-step or gently paced ±1 stepping
+-- (5 calls total on multi-step clients, <= 10 calls/frame on 1-step clients) so the
+-- WoW 3D TabardModel texture compositor is NEVER flooded or glitched!
 function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
-    if not model or not target then
+    if not model or not self:IsValidDesign(target) then
         if onDone then onDone(false) end
         return
     end
 
     self:CancelSeek(model)
 
+    local tgt = self:CopyDesign(target)
+    model.desiredDesign = self:CopyDesign(tgt)
+
+    local tgtBg = self:DecodeBackground(tgt.ub)
+    local tgtBStyle, tgtBCol = self:DecodeBorder(tgt.ubo)
+    local tgtEStyle, tgtECol = self:DecodeEmblem(tgt.ue)
+
     local job = {
         model = model,
-        target = self:CopyDesign(target),
+        target = tgt,
+        tgtBg = tgtBg,
+        tgtBStyle = tgtBStyle,
+        tgtBCol = tgtBCol,
+        tgtEStyle = tgtEStyle,
+        tgtECol = tgtECol,
         onDone = onDone,
+        phase = "WAIT_READY",
+        pass = 1,
+        startedAt = GetTime and GetTime() or 0,
+        initTried = false,
+        axisState = nil,
+        fbState = nil,
+        hintVar = hintVar,
+        hintDelta = hintDelta,
+        hintTried = false,
+        driver = GetOrCreateDriver(model),
     }
     activeSeeks[model] = job
 
@@ -227,90 +452,286 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
         end
     end
 
-    local cur = self:ReadModel(model)
-    if not cur then
-        finish(false)
-        return
+    local function setPhase(nextPhase)
+        job.phase = nextPhase
+        job.axisState = nil
+        job.fbState = nil
     end
 
-    -- Already exact match
-    if self:DesignsEqual(cur, job.target) then
-        finish(true)
-        return
-    end
-
-    -- Ultra-fast path: apply hint delta from live click (1 single call!)
-    if hintVar and hintVar >= 1 and hintVar <= 5 and hintDelta and hintDelta ~= 0 then
-        local step = hintDelta > 0 and 1 or -1
-        for _ = 1, 6 do
-            model:CycleVariation(hintVar, step)
-            cur = self:ReadModel(model)
-            if cur and self:DesignsEqual(cur, job.target) then
-                finish(true)
-                return
-            end
-        end
-    end
-
-    -- Fast synchronous background & border sync
-    MatchBackground(model, job.target)
-    MatchBorder(model, job.target)
-
-    -- Fast 1-axis emblem sync (covers all single-axis changes instantly)
-    if TryFastEmblemMatch(model, job.target) then
-        finish(true)
-        return
-    end
-
-    -- Both emblem style AND color differ: step 2 emblem colors per frame so client never stutters
-    local driver = CreateFrame("Frame")
-    job.driver = driver
-    job.colorSteps = 0
-    job.maxColors = 26
-
-    driver:SetScript("OnUpdate", function()
+    local function runFrameBudget()
         if activeSeeks[model] ~= job then
-            driver:SetScript("OnUpdate", nil)
+            if job.driver then
+                job.driver:SetScript("OnUpdate", nil)
+            end
             return
         end
 
-        -- Process 2 emblem colors per frame (~400 CycleVariation calls/frame -> <10ms, zero stutter)
-        for _ = 1, 2 do
-            job.colorSteps = job.colorSteps + 1
-            if job.colorSteps > job.maxColors then
-                finish(false)
+        if model.IsVisible and not model:IsVisible() then
+            -- Model was hidden before finishing; keep desiredDesign so OnShow will resume cleanly
+            finish(false)
+            return
+        end
+
+        local stepsUsed = 0
+        while stepsUsed < MAX_STEPS_PER_FRAME do
+            if activeSeeks[model] ~= job then
                 return
             end
 
-            model:CycleVariation(2, 1)
-            local c = TabardSync:ReadModel(model)
-            if not c then
-                finish(false)
-                return
-            end
-            if c.ue == job.target.ue and c.le == job.target.le then
-                finish(true)
-                return
-            end
+            local now = GetTime and GetTime() or 0
+            local cur = TabardSync:ReadModel(model)
 
-            local startUe, startLe = c.ue, c.le
-            for i = 1, 260 do
-                model:CycleVariation(1, 1)
-                c = TabardSync:ReadModel(model)
-                if not c then
-                    finish(false)
+            -- PHASE 0: Wait for model to finish async unit load / tabard initialization
+            if job.phase == "WAIT_READY" then
+                if model.unitLoaded == false and (now - (model.unitSetAt or job.startedAt)) < 0.12 then
                     return
                 end
-                if c.ue == job.target.ue and c.le == job.target.le then
+                if not cur then
+                    if not job.initTried and model.InitializeTabardColors then
+                        job.initTried = true
+                        pcall(model.InitializeTabardColors, model)
+                        cur = TabardSync:ReadModel(model)
+                    end
+                    if not cur then
+                        if (now - job.startedAt) >= MAX_WAIT_READY_SECS then
+                            finish(false)
+                        end
+                        return
+                    end
+                end
+
+                if TabardSync:DesignsEqual(cur, tgt) then
                     finish(true)
                     return
                 end
-                if i > 1 and c.ue == startUe and c.le == startLe then
-                    break
+
+                -- Ultra-fast 1-click hint path for live streaming from Guild Leader
+                if not job.hintTried and job.hintVar and job.hintVar >= 1 and job.hintVar <= 5 and job.hintDelta and job.hintDelta ~= 0 then
+                    job.hintTried = true
+                    local step = job.hintDelta > 0 and 1 or -1
+                    pcall(model.CycleVariation, model, job.hintVar, step)
+                    stepsUsed = stepsUsed + 1
+                    cur = TabardSync:ReadModel(model)
+                    if cur and TabardSync:DesignsEqual(cur, tgt) then
+                        finish(true)
+                        return
+                    end
                 end
+
+                setPhase("BG")
+
+            -- PHASE 1: Background (var 5)
+            elseif job.phase == "BG" then
+                if not cur then return end
+                if cur.ub == tgt.ub and cur.lb == tgt.lb then
+                    setPhase("BORDER_STYLE")
+                else
+                    job.axisState = job.axisState or NewAxisState()
+                    local res = StepSingleAxis(
+                        model, 5, cur,
+                        function(d) return TabardSync:DecodeBackground(d.ub) end,
+                        job.tgtBg, 51,
+                        function(d) return d.ub == tgt.ub and d.lb == tgt.lb end,
+                        function(d) return tostring(d.ub) .. ":" .. tostring(d.lb) end,
+                        80, job.axisState
+                    )
+                    stepsUsed = stepsUsed + 1
+                    if res == "DONE" then
+                        setPhase("BORDER_STYLE")
+                    elseif res == "WAIT" then
+                        return
+                    elseif res == "FAILED" then
+                        setPhase("BORDER_STYLE")
+                    end
+                end
+
+            -- PHASE 2A: Border Style (var 3)
+            elseif job.phase == "BORDER_STYLE" then
+                if not cur then return end
+                if cur.ubo == tgt.ubo and cur.lbo == tgt.lbo then
+                    setPhase("EMBLEM_COLOR")
+                elseif job.tgtBStyle ~= nil then
+                    local curBS = TabardSync:DecodeBorder(cur.ubo)
+                    if curBS == job.tgtBStyle then
+                        setPhase("BORDER_COLOR")
+                    elseif curBS == nil then
+                        setPhase("BORDER_FALLBACK")
+                    else
+                        job.axisState = job.axisState or NewAxisState()
+                        local res = StepSingleAxis(
+                            model, 3, cur,
+                            function(d) local s = TabardSync:DecodeBorder(d.ubo); return s end,
+                            job.tgtBStyle, 6,
+                            function(d) local s = TabardSync:DecodeBorder(d.ubo); return s == job.tgtBStyle end,
+                            function(d) local s = TabardSync:DecodeBorder(d.ubo); return tostring(s or d.ubo) end,
+                            16, job.axisState
+                        )
+                        stepsUsed = stepsUsed + 1
+                        if res == "DONE" then
+                            setPhase("BORDER_COLOR")
+                        elseif res == "WAIT" then
+                            return
+                        elseif res == "FAILED" then
+                            setPhase("BORDER_FALLBACK")
+                        end
+                    end
+                else
+                    setPhase("BORDER_FALLBACK")
+                end
+
+            -- PHASE 2B: Border Color (var 4)
+            elseif job.phase == "BORDER_COLOR" then
+                if not cur then return end
+                if cur.ubo == tgt.ubo and cur.lbo == tgt.lbo then
+                    setPhase("EMBLEM_COLOR")
+                else
+                    job.axisState = job.axisState or NewAxisState()
+                    local modC = (job.tgtBStyle and job.tgtBStyle >= 6) and 4 or 17
+                    local res = StepSingleAxis(
+                        model, 4, cur,
+                        function(d) local _, c = TabardSync:DecodeBorder(d.ubo); return c end,
+                        job.tgtBCol, modC,
+                        function(d) return d.ubo == tgt.ubo and d.lbo == tgt.lbo end,
+                        function(d) return tostring(d.ubo) .. ":" .. tostring(d.lbo) end,
+                        28, job.axisState
+                    )
+                    stepsUsed = stepsUsed + 1
+                    if res == "DONE" then
+                        setPhase("EMBLEM_COLOR")
+                    elseif res == "WAIT" then
+                        return
+                    elseif res == "FAILED" then
+                        setPhase("BORDER_FALLBACK")
+                    end
+                end
+
+            -- PHASE 2C: Unknown-Border paced 2D fallback
+            elseif job.phase == "BORDER_FALLBACK" then
+                if not cur then return end
+                if cur.ubo == tgt.ubo and cur.lbo == tgt.lbo then
+                    setPhase("EMBLEM_COLOR")
+                else
+                    job.fbState = job.fbState or { maxOuter = 14, maxInner = 28 }
+                    local res, used = StepFallback2D(
+                        model, 3, 4,
+                        function(d) return d.ubo == tgt.ubo and d.lbo == tgt.lbo end,
+                        function(d) return tostring(d.ubo) .. ":" .. tostring(d.lbo) end,
+                        job.fbState
+                    )
+                    stepsUsed = stepsUsed + (used or 1)
+                    if res == "DONE" or res == "FAILED" then
+                        setPhase("EMBLEM_COLOR")
+                    elseif res == "WAIT" then
+                        return
+                    end
+                end
+
+            -- PHASE 3A: Emblem Color (var 2) — ALWAYS match color BEFORE style (<=17 steps instead of 3,332!)
+            elseif job.phase == "EMBLEM_COLOR" then
+                if not cur then return end
+                if cur.ue == tgt.ue and cur.le == tgt.le then
+                    setPhase("VERIFY")
+                elseif job.tgtECol ~= nil then
+                    local _, curEC = TabardSync:DecodeEmblem(cur.ue)
+                    if curEC == job.tgtECol then
+                        setPhase("EMBLEM_STYLE")
+                    elseif curEC == nil then
+                        setPhase("EMBLEM_FALLBACK")
+                    else
+                        job.axisState = job.axisState or NewAxisState()
+                        local res = StepSingleAxis(
+                            model, 2, cur,
+                            function(d) local _, c = TabardSync:DecodeEmblem(d.ue); return c end,
+                            job.tgtECol, 17,
+                            function(d) local _, c = TabardSync:DecodeEmblem(d.ue); return c == job.tgtECol end,
+                            function(d) local _, c = TabardSync:DecodeEmblem(d.ue); return tostring(c or d.ue) end,
+                            28, job.axisState
+                        )
+                        stepsUsed = stepsUsed + 1
+                        if res == "DONE" then
+                            setPhase("EMBLEM_STYLE")
+                        elseif res == "WAIT" then
+                            return
+                        elseif res == "FAILED" then
+                            setPhase("EMBLEM_FALLBACK")
+                        end
+                    end
+                else
+                    setPhase("EMBLEM_FALLBACK")
+                end
+
+            -- PHASE 3B: Emblem Style (var 1) — color already matches!
+            elseif job.phase == "EMBLEM_STYLE" then
+                if not cur then return end
+                if cur.ue == tgt.ue and cur.le == tgt.le then
+                    setPhase("VERIFY")
+                else
+                    job.axisState = job.axisState or NewAxisState()
+                    local res = StepSingleAxis(
+                        model, 1, cur,
+                        function(d) local s = TabardSync:DecodeEmblem(d.ue); return s end,
+                        job.tgtEStyle, 196,
+                        function(d) return d.ue == tgt.ue and d.le == tgt.le end,
+                        function(d) return tostring(d.ue) .. ":" .. tostring(d.le) end,
+                        280, job.axisState
+                    )
+                    stepsUsed = stepsUsed + 1
+                    if res == "DONE" then
+                        setPhase("VERIFY")
+                    elseif res == "WAIT" then
+                        return
+                    elseif res == "FAILED" then
+                        setPhase("EMBLEM_FALLBACK")
+                    end
+                end
+
+            -- PHASE 3C: Unknown-Emblem paced 2D fallback
+            elseif job.phase == "EMBLEM_FALLBACK" then
+                if not cur then return end
+                if cur.ue == tgt.ue and cur.le == tgt.le then
+                    setPhase("VERIFY")
+                else
+                    job.fbState = job.fbState or { maxOuter = 26, maxInner = 320 }
+                    local res, used = StepFallback2D(
+                        model, 2, 1,
+                        function(d) return d.ue == tgt.ue and d.le == tgt.le end,
+                        function(d) return tostring(d.ue) .. ":" .. tostring(d.le) end,
+                        job.fbState
+                    )
+                    stepsUsed = stepsUsed + (used or 1)
+                    if res == "DONE" or res == "FAILED" then
+                        setPhase("VERIFY")
+                    elseif res == "WAIT" then
+                        return
+                    end
+                end
+
+            -- PHASE 4: Strict final verification (guarantees 100% 6-fileID exact match!)
+            elseif job.phase == "VERIFY" then
+                if cur and TabardSync:DesignsEqual(cur, tgt) then
+                    finish(true)
+                    return
+                elseif job.pass < 2 then
+                    job.pass = job.pass + 1
+                    setPhase("BG")
+                else
+                    finish(false)
+                    return
+                end
+            else
+                finish(false)
+                return
             end
         end
-    end)
+    end
+
+    -- Try immediate first-frame budget (completes in 1 frame / 0ms on multi-step clients!)
+    runFrameBudget()
+
+    -- If still active, continue gently on subsequent frames via reused driver frame
+    if activeSeeks[model] == job then
+        job.driver:SetScript("OnUpdate", runFrameBudget)
+    end
 end
 
 -- Create a crisp 2D Flat Tabard Preview widget (works anywhere at 0ms latency using the 6 fileIDs!)
@@ -361,22 +782,28 @@ function TabardSync:Create2DPreview(parent, width, height)
     frame.emblemLayer = makeLayerSet(2)
 
     local function applyPair(layer, upperFile, lowerFile)
-        if upperFile and upperFile ~= 0 then
+        upperFile = tonumber(upperFile) or 0
+        lowerFile = tonumber(lowerFile) or 0
+        if upperFile > 0 then
             layer.tl:SetTexture(upperFile)
             layer.tr:SetTexture(upperFile)
             layer.tl:Show()
             layer.tr:Show()
         else
+            layer.tl:SetTexture(nil)
+            layer.tr:SetTexture(nil)
             layer.tl:Hide()
             layer.tr:Hide()
         end
 
-        if lowerFile and lowerFile ~= 0 then
+        if lowerFile > 0 then
             layer.bl:SetTexture(lowerFile)
             layer.br:SetTexture(lowerFile)
             layer.bl:Show()
             layer.br:Show()
         else
+            layer.bl:SetTexture(nil)
+            layer.br:SetTexture(nil)
             layer.bl:Hide()
             layer.br:Hide()
         end
@@ -399,6 +826,7 @@ end
 
 -- Helper to configure a standalone interactive 3D TabardModel
 -- Fixes Blizzard's hardcoded TabardFrame lower-left camera offset, enlarges the character,
+-- preserves desiredDesign cleanly across OnShow/OnModelLoaded/UNIT_MODEL_CHANGED,
 -- and adds smooth Left-Drag rotate, Right-Drag pan, Mouse-Wheel zoom, and a Reset button.
 function TabardSync:Create3DModel(parent, width, height)
     local model = CreateFrame("TabardModel", nil, parent)
@@ -416,6 +844,11 @@ function TabardSync:Create3DModel(parent, width, height)
     model.panZ = model.defaultPanZ
     model.cameraCalibrated = false
     model.initialized = false
+    model.unitInitialized = false
+    model.unitLoaded = false
+    model.unitSetAt = 0
+    model.desiredDesign = nil
+    model.reloadSeq = 0
 
     -- Single unified transform: SetPosition(zoomX, panY, panZ) handles BOTH zoom and pan
     -- without fighting SetPortraitZoom or SetCamDistanceScale!
@@ -467,36 +900,96 @@ function TabardSync:Create3DModel(parent, width, height)
         applyCamera()
     end
 
+    local function restoreDesiredIfNeeded()
+        if not model:IsVisible() then
+            return
+        end
+        if not model.desiredDesign or not TabardSync:IsValidDesign(model.desiredDesign) then
+            return
+        end
+        if TabardSync:IsModelSeeking(model) then
+            return
+        end
+        local cur = TabardSync:ReadModel(model)
+        if not cur or not TabardSync:DesignsEqual(cur, model.desiredDesign) then
+            TabardSync:SeekModel(model, model.desiredDesign, 0, 0)
+        end
+    end
+
     local function ensureUnit(forceRefresh)
         if not model:IsVisible() then
             return
         end
         if forceRefresh or not model.unitInitialized then
             model.unitInitialized = true
-            pcall(model.SetUnit, model, "player")
-            if not model.initialized then
-                pcall(model.InitializeTabardColors, model)
-                model.initialized = true
+            model.unitLoaded = false
+            model.unitSetAt = GetTime and GetTime() or 0
+            model.reloadSeq = (model.reloadSeq or 0) + 1
+            local seq = model.reloadSeq
+
+            local okSet = pcall(model.SetUnit, model, "player", false)
+            if not okSet then
+                pcall(model.SetUnit, model, "player")
             end
+            pcall(model.InitializeTabardColors, model)
+            model.initialized = true
             calibrateAndApply()
-            C_Timer.After(0.05, function()
-                if model:IsVisible() then
-                    applyCamera()
+
+            C_Timer.After(0.15, function()
+                if not model:IsVisible() or model.reloadSeq ~= seq then
+                    return
                 end
+                model.unitLoaded = true
+                applyCamera()
+                restoreDesiredIfNeeded()
             end)
         end
     end
 
-    model.EnsureReady = ensureUnit
-    model.ApplyCamera = applyCamera
+    local function forceReloadModel(preserveDesign)
+        if not model:IsVisible() then
+            return
+        end
+        local target = preserveDesign
+        if not target then
+            target = model.desiredDesign or TabardSync:ReadModel(model)
+        end
+        if target and TabardSync:IsValidDesign(target) then
+            model.desiredDesign = TabardSync:CopyDesign(target)
+        end
+        TabardSync:CancelSeek(model)
+        ensureUnit(true)
+    end
+
+    function model:EnsureReady(forceRefresh)
+        ensureUnit(forceRefresh == true)
+    end
+    function model:ApplyCamera()
+        applyCamera()
+    end
+    function model:ForceReload(preserveDesign)
+        forceReloadModel(preserveDesign)
+    end
 
     model:SetScript("OnShow", function()
         ensureUnit(false)
         applyCamera()
+        C_Timer.After(0.05, function()
+            if model:IsVisible() then
+                applyCamera()
+                restoreDesiredIfNeeded()
+            end
+        end)
     end)
 
     model:SetScript("OnModelLoaded", function()
+        model.unitLoaded = true
+        if not model.initialized then
+            pcall(model.InitializeTabardColors, model)
+            model.initialized = true
+        end
         applyCamera()
+        restoreDesiredIfNeeded()
     end)
 
     model:RegisterEvent("UNIT_MODEL_CHANGED")
@@ -507,16 +1000,12 @@ function TabardSync:Create3DModel(parent, width, height)
             return
         end
         if model:IsVisible() then
-            local prev = TabardSync:ReadModel(model)
-            pcall(model.SetUnit, model, "player")
-            applyCamera()
-            if prev then
-                C_Timer.After(0.05, function()
-                    if model:IsVisible() then
-                        TabardSync:SeekModel(model, prev, 0, 0)
-                    end
-                end)
+            -- Always preserve desiredDesign (NEVER snapshot a half-seeked intermediate model state!)
+            local target = model.desiredDesign
+            if not target and not TabardSync:IsModelSeeking(model) then
+                target = TabardSync:ReadModel(model)
             end
+            forceReloadModel(target)
         end
     end)
 
@@ -568,7 +1057,7 @@ function TabardSync:Create3DModel(parent, width, height)
         end
     end)
 
-    -- Left / Right rotate buttons + Reset camera button
+    -- Left / Right rotate buttons + Reset camera & 3D model button
     local rotLeft = CreateFrame("Button", nil, model)
     rotLeft:SetSize(24, 24)
     rotLeft:SetPoint("BOTTOMLEFT", model, "BOTTOMLEFT", 4, 4)
@@ -596,7 +1085,7 @@ function TabardSync:Create3DModel(parent, width, height)
     end)
 
     local resetCam = CreateFrame("Button", nil, model, "UIPanelButtonTemplate")
-    resetCam:SetSize(44, 18)
+    resetCam:SetSize(48, 18)
     resetCam:SetPoint("LEFT", rotRight, "RIGHT", 4, 0)
     resetCam:SetText(GTV.L.BTN_RESET_CAM)
     resetCam:SetScript("OnClick", function()
@@ -604,7 +1093,17 @@ function TabardSync:Create3DModel(parent, width, height)
         model.zoomX = model.defaultZoomX
         model.panY = model.defaultPanY
         model.panZ = model.defaultPanZ
-        applyCamera()
+        forceReloadModel(nil)
+    end)
+    resetCam:SetScript("OnEnter", function(self)
+        if GameTooltip then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine(GTV.L.BTN_RESET_3D_TIP, 1, 1, 1, true)
+            GameTooltip:Show()
+        end
+    end)
+    resetCam:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
     end)
 
     return model

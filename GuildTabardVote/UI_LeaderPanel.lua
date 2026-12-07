@@ -86,10 +86,13 @@ function UI_LeaderPanel:GetActiveModel()
     if dockedToVendor and TabardFrame and TabardFrame:IsShown() and TabardModel then
         return TabardModel
     end
-    if panel and panel.standaloneModel then
+    if panel and panel:IsShown() and panel.standaloneModel and panel.standaloneModel:IsVisible() then
         return panel.standaloneModel
     end
-    return TabardModel
+    if TabardFrame and TabardFrame:IsShown() and TabardModel then
+        return TabardModel
+    end
+    return nil
 end
 
 local function ReadLeaderCurrentDesign()
@@ -126,6 +129,10 @@ local function EnsurePanel()
     })
     f:SetSize(316, 474)
     f:SetFrameStrata("HIGH")
+    if f.SetToplevel then
+        f:SetToplevel(true)
+    end
+    f:EnableMouse(true)
     f:Hide()
     GTV:AttachDrag(f)
 
@@ -153,7 +160,7 @@ local function EnsurePanel()
     end)
 
     local gmFullBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    gmFullBtn:SetSize(88, 20)
+    gmFullBtn:SetSize(94, 20)
     gmFullBtn:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
     gmFullBtn:SetText(GTV.L.GM_MENU_BIG_BTN)
     if gmFullBtn.GetFontString and gmFullBtn:GetFontString() then
@@ -161,6 +168,10 @@ local function EnsurePanel()
     end
     gmFullBtn:SetScript("OnClick", function()
         GTV:PlaySound("IG_MAINMENU_OPEN", 850)
+        -- Hide standalone Leader Panel if not actively hosting a live/test session so windows never overlap
+        if isStandaloneMode and not GTV.Protocol:IsTestModeActive() and not GTV.Protocol:IsLeading() then
+            f:Hide()
+        end
         if GTV.UI_GMMenu then
             GTV.UI_GMMenu:Open()
         end
@@ -192,8 +203,13 @@ local function EnsurePanel()
     f.standaloneModel = model
 
     local function onStandaloneStep(varIndex, delta)
-        model:EnsureReady()
-        model:CycleVariation(varIndex, delta)
+        GTV.TabardSync:CancelSeek(model)
+        model:EnsureReady(false)
+        pcall(model.CycleVariation, model, varIndex, delta)
+        local d = GTV.TabardSync:ReadModel(model)
+        if d then
+            model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+        end
         GTV.Protocol:OnLeaderModelChanged(model, varIndex, delta)
     end
 
@@ -983,6 +999,12 @@ function UI_LeaderPanel:ShowForVendorFrame()
     end
     f.title:SetText(GTV.L.LEADER_PANEL_TITLE)
     f:Show()
+    if f.Raise then
+        f:Raise()
+    end
+    if GTV.UI_MemberWindow and GTV.UI_MemberWindow:IsShown() then
+        GTV.UI_MemberWindow:PositionWindow(true)
+    end
     if IsInGuild and IsInGuild() then
         GTV.Protocol:SendGuildBoardHello()
     end
@@ -996,9 +1018,31 @@ function UI_LeaderPanel:ShowStandalone(isTestMode)
     f.designerPane:Show()
     f:SetSize(550, 474)
     f:ClearAllPoints()
-    f:SetPoint("CENTER", UIParent, "CENTER", isTestMode and -260 or 0, 0)
+
+    if isTestMode then
+        local screenW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1366
+        if screenW >= 1348 then
+            -- Non-overlapping side-by-side with MemberWindow (550px left + 10px gap + 784px right)
+            f:SetPoint("CENTER", UIParent, "CENTER", -397, 0)
+        else
+            f:SetPoint("LEFT", UIParent, "LEFT", 12, 0)
+        end
+    else
+        -- Outside test mode, hide MemberWindow so LeaderPanel never overlaps it!
+        if GTV.UI_MemberWindow and GTV.UI_MemberWindow:IsShown() then
+            GTV.UI_MemberWindow:Hide()
+        end
+        f:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+    end
+
     f.title:SetText(isTestMode and (GTV.L.LEADER_PANEL_TITLE .. " (TEST)") or GTV.L.LEADER_PANEL_TITLE)
     f:Show()
+    if f.Raise then
+        f:Raise()
+    end
+    if isTestMode and GTV.UI_MemberWindow and GTV.UI_MemberWindow:IsShown() then
+        GTV.UI_MemberWindow:PositionWindow(true)
+    end
     if not isTestMode and IsInGuild and IsInGuild() then
         GTV.Protocol:SendGuildBoardHello()
     end

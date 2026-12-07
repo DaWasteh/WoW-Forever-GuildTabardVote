@@ -4,10 +4,14 @@ local UI_MemberWindow = {}
 GTV.UI_MemberWindow = UI_MemberWindow
 
 local win
-local activeTab = "DESIGN" -- "LIVE" | "TIMED" | "DESIGN" | "SAVED"
+local activeTab = "DESIGN" -- "LIVE" | "TIMED" | "DESIGN" | "SAVED" | "GM"
 local selectedDesignId = nil
+local currentDesign = nil
+local previewLabel = nil
 local rightRowPool = {}
 local toastTimer = nil
+local openSeq = 0
+local seekSeq = 0
 
 local function ShowToast(msg, r, g, b)
     if not win or not win.toastText then
@@ -25,6 +29,10 @@ local function ShowToast(msg, r, g, b)
             win.toastBar:Hide()
         end
     end) or nil
+end
+
+function UI_MemberWindow:ShowToast(msg, r, g, b)
+    ShowToast(msg, r, g, b)
 end
 
 local function CreateCustomRow(parent, yOffset, varIndex, labelText, onStep)
@@ -67,16 +75,20 @@ local function CreateCustomRow(parent, yOffset, varIndex, labelText, onStep)
     return row
 end
 
-local function StyleTabButton(btn, selected)
+local function StyleTabButton(btn, selected, isGold)
     if selected then
         btn:LockHighlight()
         if btn.GetFontString and btn:GetFontString() then
-            btn:GetFontString():SetTextColor(1.0, 0.88, 0.35)
+            btn:GetFontString():SetTextColor(1.0, 0.90, 0.35)
         end
     else
         btn:UnlockHighlight()
         if btn.GetFontString and btn:GetFontString() then
-            btn:GetFontString():SetTextColor(0.82, 0.82, 0.82)
+            if isGold then
+                btn:GetFontString():SetTextColor(1.0, 0.82, 0.28)
+            else
+                btn:GetFontString():SetTextColor(0.82, 0.82, 0.82)
+            end
         end
     end
 end
@@ -87,28 +99,99 @@ local function ColorBtnText(btn, r, g, b)
     end
 end
 
-local function SyncModelAnd2D(targetDesign, hintVar, hintDelta)
-    if not win or not win:IsShown() then
+local function UpdateBanner()
+    if not win or not win.previewBanner then
         return
     end
-    win.preview2D:SetDesign(targetDesign)
-    if targetDesign then
-        win.model:EnsureReady(false)
-        win.syncHint:Show()
-        GTV.TabardSync:SeekModel(win.model, targetDesign, hintVar, hintDelta, function()
-            if win and win.syncHint then
-                win.syncHint:Hide()
-            end
-        end)
+    if previewLabel and previewLabel ~= "" and activeTab ~= "GM" then
+        win.previewBannerText:SetText(previewLabel)
+        win.previewBanner:Show()
+        win.returnLiveBtn:SetShown(GTV.Protocol:HasActiveSession() and selectedDesignId ~= nil)
+    else
+        win.previewBanner:Hide()
     end
 end
 
-local function UpdateEditor2DFromModel()
+-- Single source of truth for displaying any tabard design in 2D + 3D preview
+local function DisplayDesign(targetDesign, bannerText, hintVar, hintDelta, isRetry)
+    if not win or not GTV.TabardSync:IsValidDesign(targetDesign) then
+        return
+    end
+
+    currentDesign = GTV.TabardSync:CopyDesign(targetDesign)
+    previewLabel = bannerText
+    win.model.desiredDesign = GTV.TabardSync:CopyDesign(currentDesign)
+    win.preview2D:SetDesign(currentDesign)
+    UpdateBanner()
+
+    if not win:IsShown() or not win.stage:IsShown() then
+        return
+    end
+
+    seekSeq = seekSeq + 1
+    local mySeek = seekSeq
+
+    win.model:EnsureReady(false)
+    win.syncHint:Show()
+    GTV.TabardSync:SeekModel(win.model, currentDesign, hintVar or 0, hintDelta or 0, function(ok)
+        if not win or seekSeq ~= mySeek then
+            return
+        end
+        if win.syncHint then
+            win.syncHint:Hide()
+        end
+        if not ok and not isRetry and win:IsShown() and win.stage:IsShown() and currentDesign then
+            local retryTarget = GTV.TabardSync:CopyDesign(currentDesign)
+            C_Timer.After(0.25, function()
+                if win and win:IsShown() and win.stage:IsShown() and seekSeq == mySeek and currentDesign and GTV.TabardSync:DesignsEqual(currentDesign, retryTarget) then
+                    DisplayDesign(retryTarget, previewLabel, 0, 0, true)
+                end
+            end)
+        end
+    end)
+end
+
+-- Never reads an intermediate half-seeked model when saving/submitting!
+local function GetCurrentEditorDesign()
     if not win then
+        return currentDesign and GTV.TabardSync:CopyDesign(currentDesign) or nil
+    end
+    if GTV.TabardSync:IsModelSeeking(win.model) and currentDesign then
+        return GTV.TabardSync:CopyDesign(currentDesign)
+    end
+    local d = GTV.TabardSync:ReadModel(win.model)
+    if d then
+        return d
+    end
+    if currentDesign then
+        return GTV.TabardSync:CopyDesign(currentDesign)
+    end
+    return nil
+end
+
+local function SyncInitialModelIfNeeded(myOpenSeq)
+    if not win or not win:IsShown() or not win.stage:IsShown() then
+        return
+    end
+    if openSeq ~= myOpenSeq then
+        return
+    end
+    if GTV.TabardSync:IsModelSeeking(win.model) then
+        return
+    end
+    if currentDesign then
+        local cur = GTV.TabardSync:ReadModel(win.model)
+        if not cur or not GTV.TabardSync:DesignsEqual(cur, currentDesign) then
+            DisplayDesign(currentDesign, previewLabel, 0, 0)
+        else
+            win.preview2D:SetDesign(currentDesign)
+        end
         return
     end
     local d = GTV.TabardSync:ReadModel(win.model)
     if d then
+        currentDesign = GTV.TabardSync:CopyDesign(d)
+        win.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
         win.preview2D:SetDesign(d)
     end
 end
@@ -125,61 +208,133 @@ local function GetSelectedGuildDesign()
 end
 
 local function SelectGuildDesign(entry)
-    if not entry then
+    if not entry or not entry.design then
         selectedDesignId = nil
-        if win and win.previewBanner then
-            win.previewBanner:Hide()
-        end
+        previewLabel = nil
+        UpdateBanner()
         return
     end
     selectedDesignId = entry.id
     if win then
         local label = (entry.note and entry.note ~= "") and entry.note or entry.authorName
-        win.previewBannerText:SetText(string.format(GTV.L.STATUS_PREVIEWING_SUGG, label))
-        win.previewBanner:Show()
-        win.returnLiveBtn:SetShown(GTV.Protocol:HasActiveSession())
-        SyncModelAnd2D(entry.design, 0, 0)
+        DisplayDesign(entry.design, string.format(GTV.L.STATUS_PREVIEWING_SUGG, label), 0, 0)
         UI_MemberWindow:Refresh()
     end
 end
 
-local function SetActiveTab(tabName)
-    activeTab = tabName
+local function LoadSavedDesign(entry)
+    if not entry or not entry.design then
+        return
+    end
+    selectedDesignId = nil
+    if win then
+        DisplayDesign(entry.design, string.format(GTV.L.STATUS_LOADED_SAVED, entry.name), 0, 0)
+        ShowToast(string.format(GTV.L.SAVED_LOADED, entry.name), 0.55, 0.85, 1.0)
+        UI_MemberWindow:Refresh()
+    end
+end
+
+local function SetActiveTab(tabName, explicitEntry)
+    openSeq = openSeq + 1
+    local mySeq = openSeq
+
+    if tabName == "GM" and not GTV:CanSeeLeaderVotes() then
+        tabName = "DESIGN"
+    end
+    activeTab = tabName or "DESIGN"
     if not win then
         return
     end
 
-    StyleTabButton(win.tabLiveBtn, activeTab == "LIVE")
-    StyleTabButton(win.tabTimedBtn, activeTab == "TIMED")
-    StyleTabButton(win.tabDesignBtn, activeTab == "DESIGN")
-    StyleTabButton(win.tabSavedBtn, activeTab == "SAVED")
+    local isGMTab = (activeTab == "GM")
 
+    StyleTabButton(win.tabLiveBtn, activeTab == "LIVE", false)
+    StyleTabButton(win.tabTimedBtn, activeTab == "TIMED", false)
+    StyleTabButton(win.tabDesignBtn, activeTab == "DESIGN", false)
+    StyleTabButton(win.tabSavedBtn, activeTab == "SAVED", false)
+    StyleTabButton(win.gmMenuBtn, isGMTab, true)
+
+    -- Mutually exclusive view visibility — ZERO overlap possible!
+    win.stage:SetShown(not isGMTab)
+    win.rightPanel:SetShown(not isGMTab)
     win.liveControls:SetShown(activeTab == "LIVE")
     win.timedControls:SetShown(activeTab == "TIMED")
     win.designControls:SetShown(activeTab == "DESIGN" or activeTab == "SAVED")
+    if win.gmPane then
+        win.gmPane:SetShown(isGMTab)
+    end
 
-    if activeTab == "LIVE" then
+    if explicitEntry then
+        SelectGuildDesign(explicitEntry)
+        return
+    end
+
+    if isGMTab then
+        GTV.TabardSync:CancelSeek(win.model)
+        win.syncHint:Hide()
+        win.previewBanner:Hide()
+        if GTV.UI_GMMenu and GTV.UI_GMMenu.OnTabActivated then
+            GTV.UI_GMMenu:OnTabActivated()
+        end
+    elseif activeTab == "LIVE" then
         local s = GTV.Protocol:GetSession()
-        if s and s.design and not selectedDesignId then
-            win.previewBanner:Hide()
-            SyncModelAnd2D(s.design, 0, 0)
-        elseif not s then
+        local sel = GetSelectedGuildDesign()
+        if s and s.design and not sel then
+            selectedDesignId = nil
+            DisplayDesign(s.design, nil, 0, 0)
+        elseif sel then
+            local cur = GTV.TabardSync:ReadModel(win.model)
+            if not currentDesign or not GTV.TabardSync:DesignsEqual(currentDesign, sel.design)
+                or (not GTV.TabardSync:IsModelSeeking(win.model) and (not cur or not GTV.TabardSync:DesignsEqual(cur, sel.design))) then
+                SelectGuildDesign(sel)
+            else
+                UpdateBanner()
+            end
+        else
             local designs = GTV.Protocol:GetGuildDesigns()
-            if not GetSelectedGuildDesign() and designs[1] then
+            if designs[1] then
                 SelectGuildDesign(designs[1])
+            else
+                UpdateBanner()
+                win.model:EnsureReady(false)
+                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
             end
         end
     elseif activeTab == "TIMED" then
-        local designs = GTV.Protocol:GetGuildDesigns()
-        if not GetSelectedGuildDesign() and designs[1] then
-            SelectGuildDesign(designs[1])
+        local sel = GetSelectedGuildDesign()
+        if sel then
+            local cur = GTV.TabardSync:ReadModel(win.model)
+            if not currentDesign or not GTV.TabardSync:DesignsEqual(currentDesign, sel.design)
+                or (not GTV.TabardSync:IsModelSeeking(win.model) and (not cur or not GTV.TabardSync:DesignsEqual(cur, sel.design))) then
+                SelectGuildDesign(sel)
+            else
+                UpdateBanner()
+            end
+        else
+            local designs = GTV.Protocol:GetGuildDesigns()
+            if designs[1] then
+                SelectGuildDesign(designs[1])
+            else
+                UpdateBanner()
+                win.model:EnsureReady(false)
+                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
+            end
         end
     else
-        win.previewBanner:Hide()
-        GTV.TabardSync:CancelSeek(win.model)
-        win.syncHint:Hide()
+        -- DESIGN or SAVED: NEVER cancel an active seek! Preserve whatever design was loaded or edited.
+        UpdateBanner()
         win.model:EnsureReady(false)
-        C_Timer.After(0.03, UpdateEditor2DFromModel)
+        if currentDesign then
+            win.preview2D:SetDesign(currentDesign)
+            if not GTV.TabardSync:IsModelSeeking(win.model) then
+                local cur = GTV.TabardSync:ReadModel(win.model)
+                if not cur or not GTV.TabardSync:DesignsEqual(cur, currentDesign) then
+                    DisplayDesign(currentDesign, previewLabel, 0, 0)
+                end
+            end
+        else
+            C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
+        end
     end
 
     UI_MemberWindow:Refresh()
@@ -233,18 +388,44 @@ local function HandleBigVoteClick(vote)
     end
 end
 
+function UI_MemberWindow:PositionWindow(forceSideBySide)
+    if not win then
+        return
+    end
+    win:ClearAllPoints()
+    local leaderShown = GTV.UI_LeaderPanel and GTV.UI_LeaderPanel:IsShown()
+    local screenW = (UIParent and UIParent.GetWidth and UIParent:GetWidth()) or 1366
+
+    if forceSideBySide or leaderShown then
+        if GTV.UI_LeaderPanel and GTV.UI_LeaderPanel:IsDockedToVendor() then
+            win:SetPoint("RIGHT", UIParent, "RIGHT", -16, 0)
+        elseif screenW >= 1348 then
+            -- Clean side-by-side with LeaderPanel (550px at -397) + 10px gap + MemberWindow (784px at +280)
+            win:SetPoint("CENTER", UIParent, "CENTER", 280, 0)
+        else
+            win:SetPoint("RIGHT", UIParent, "RIGHT", -12, 0)
+        end
+    else
+        win:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+    end
+end
+
 local function EnsureWindow()
     if win then
         return win
     end
 
     local f = GTV:CreateBackdropFrame(UIParent, "GuildTabardVoteMemberWindow", {
-        bgColor = { 0.06, 0.07, 0.11, 0.96 },
+        bgColor = { 0.06, 0.07, 0.11, 0.97 },
         borderColor = { 0.82, 0.67, 0.28, 1.0 },
     })
     f:SetSize(784, 526)
-    f:SetPoint("CENTER", UIParent, "CENTER", 140, 0)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
     f:SetFrameStrata("HIGH")
+    if f.SetToplevel then
+        f:SetToplevel(true)
+    end
+    f:EnableMouse(true)
     f:Hide()
     GTV:AttachDrag(f)
 
@@ -258,6 +439,9 @@ local function EnsureWindow()
             GTV.Protocol:SendParticipation("LEAVE")
         end
         GTV.TabardSync:CancelSeek(f.model)
+        if f.syncHint then
+            f.syncHint:Hide()
+        end
     end)
 
     local acc = 0
@@ -265,7 +449,7 @@ local function EnsureWindow()
         acc = acc + elapsed
         if acc >= 15 then
             acc = 0
-            if activeTab == "TIMED" then
+            if activeTab == "TIMED" or activeTab == "GM" then
                 UI_MemberWindow:Refresh()
             end
         end
@@ -279,33 +463,24 @@ local function EnsureWindow()
 
     local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("LEFT", icon, "RIGHT", 10, 4)
+    title:SetWidth(560)
+    title:SetJustifyH("LEFT")
+    if title.SetWordWrap then title:SetWordWrap(false) end
     title:SetText(GTV.L.ADDON_SUBTITLE)
     title:SetTextColor(1.0, 0.84, 0.30)
 
     local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     statusText:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -2)
+    statusText:SetWidth(560)
+    statusText:SetJustifyH("LEFT")
+    if statusText.SetWordWrap then statusText:SetWordWrap(false) end
     f.statusText = statusText
 
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
 
-    -- Guild Master dedicated GM Results Menu button + Leader Panel shortcut in top bar!
-    local gmMenuBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    gmMenuBtn:SetSize(136, 26)
-    gmMenuBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -48)
-    gmMenuBtn:SetText(GTV.L.TAB_GM_MENU)
-    ColorBtnText(gmMenuBtn, 1.0, 0.86, 0.25)
-    gmMenuBtn:SetScript("OnClick", function()
-        GTV:PlaySound("IG_MAINMENU_OPEN", 850)
-        if GTV.UI_GMMenu then
-            GTV.UI_GMMenu:Open()
-        end
-    end)
-    gmMenuBtn:Hide()
-    f.gmMenuBtn = gmMenuBtn
-
     local leaderPanelBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    leaderPanelBtn:SetSize(108, 22)
+    leaderPanelBtn:SetSize(112, 22)
     leaderPanelBtn:SetPoint("RIGHT", closeBtn, "LEFT", -6, 0)
     leaderPanelBtn:SetText(GTV.L.BTN_LEADER_PANEL)
     ColorBtnText(leaderPanelBtn, 1.0, 0.88, 0.35)
@@ -318,7 +493,7 @@ local function EnsureWindow()
     leaderPanelBtn:Hide()
     f.leaderPanelBtn = leaderPanelBtn
 
-    -- 4 Top Mode Tabs
+    -- 5 Clean Top Mode Tabs spanning exact 756px content width (14..770, 6px gaps — ZERO overlap!)
     local tabLiveBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     tabLiveBtn:SetSize(134, 26)
     tabLiveBtn:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -48)
@@ -330,7 +505,7 @@ local function EnsureWindow()
     f.tabLiveBtn = tabLiveBtn
 
     local tabTimedBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    tabTimedBtn:SetSize(142, 26)
+    tabTimedBtn:SetSize(144, 26)
     tabTimedBtn:SetPoint("LEFT", tabLiveBtn, "RIGHT", 6, 0)
     tabTimedBtn:SetText(GTV.L.TAB_TIMED)
     tabTimedBtn:SetScript("OnClick", function()
@@ -340,7 +515,7 @@ local function EnsureWindow()
     f.tabTimedBtn = tabTimedBtn
 
     local tabDesignBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    tabDesignBtn:SetSize(132, 26)
+    tabDesignBtn:SetSize(130, 26)
     tabDesignBtn:SetPoint("LEFT", tabTimedBtn, "RIGHT", 6, 0)
     tabDesignBtn:SetText(GTV.L.TAB_DESIGN)
     tabDesignBtn:SetScript("OnClick", function()
@@ -350,7 +525,7 @@ local function EnsureWindow()
     f.tabDesignBtn = tabDesignBtn
 
     local tabSavedBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    tabSavedBtn:SetSize(146, 26)
+    tabSavedBtn:SetSize(150, 26)
     tabSavedBtn:SetPoint("LEFT", tabDesignBtn, "RIGHT", 6, 0)
     tabSavedBtn:SetText(string.format(GTV.L.TAB_SAVED, 0))
     tabSavedBtn:SetScript("OnClick", function()
@@ -359,20 +534,35 @@ local function EnsureWindow()
     end)
     f.tabSavedBtn = tabSavedBtn
 
-    -- Inline Toast Feedback Bar (top right above right panel, unmistakable instant feedback!)
+    -- Integrated 5th Tab: Guild Master Anonymous Results (strictly GM / Test Mode only!)
+    local gmMenuBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    gmMenuBtn:SetSize(174, 26)
+    gmMenuBtn:SetPoint("LEFT", tabSavedBtn, "RIGHT", 6, 0)
+    gmMenuBtn:SetText(GTV.L.TAB_GM_MENU)
+    ColorBtnText(gmMenuBtn, 1.0, 0.86, 0.25)
+    gmMenuBtn:SetScript("OnClick", function()
+        GTV:PlaySound("IG_CHARACTER_INFO_TAB", 841)
+        SetActiveTab("GM")
+    end)
+    gmMenuBtn:Hide()
+    f.gmMenuBtn = gmMenuBtn
+
+    -- Inline Toast Feedback Bar (works on ALL tabs including GM tab!)
     local toastBar = GTV:CreateBackdropFrame(f, nil, {
-        bgColor = { 0.08, 0.14, 0.10, 0.96 },
+        bgColor = { 0.08, 0.14, 0.10, 0.97 },
         borderColor = { 0.35, 0.85, 0.45, 0.95 },
         edgeSize = 10,
     })
-    toastBar:SetSize(454, 24)
-    toastBar:SetPoint("TOP", f, "TOP", -150, -82)
-    toastBar:SetFrameLevel(f:GetFrameLevel() + 20)
+    toastBar:SetSize(460, 24)
+    toastBar:SetPoint("TOP", f, "TOP", 0, -82)
+    toastBar:SetFrameLevel(f:GetFrameLevel() + 40)
     toastBar:Hide()
     f.toastBar = toastBar
 
     local toastText = toastBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     toastText:SetPoint("CENTER", toastBar, "CENTER", 0, 0)
+    toastText:SetWidth(440)
+    toastText:SetJustifyH("CENTER")
     f.toastText = toastText
 
     -- LEFT STAGE: 3D TabardModel + 2D Flat Preview
@@ -405,7 +595,7 @@ local function EnsureWindow()
         edgeSize = 10,
     })
     previewBox:SetSize(126, 174)
-    previewBox:SetPoint("TOPRIGHT", stage, "TOPRIGHT", -10, -18)
+    previewBox:SetPoint("TOPRIGHT", stage, "TOPRIGHT", -10, -14)
 
     local previewTitle = previewBox:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     previewTitle:SetPoint("TOP", previewBox, "TOP", 0, -8)
@@ -438,17 +628,18 @@ local function EnsureWindow()
     returnLiveBtn:SetText(GTV.L.BTN_RETURN_LIVE)
     returnLiveBtn:SetScript("OnClick", function()
         selectedDesignId = nil
-        previewBanner:Hide()
+        previewLabel = nil
+        UpdateBanner()
         local s = GTV.Protocol:GetSession()
         if s and s.design then
-            SyncModelAnd2D(s.design, 0, 0)
+            DisplayDesign(s.design, nil, 0, 0)
         end
         UI_MemberWindow:Refresh()
     end)
     f.returnLiveBtn = returnLiveBtn
 
     -- =====================================================================
-    -- BOTTOM-LEFT A: ANONYMOUS VOTING BUTTONS (REAL BUTTON WIDGETS!)
+    -- BOTTOM-LEFT A: ANONYMOUS VOTING BUTTONS
     -- =====================================================================
     local liveControls = GTV:CreateBackdropFrame(f, nil, {
         bgColor = { 0.08, 0.09, 0.14, 0.92 },
@@ -534,11 +725,17 @@ local function EnsureWindow()
 
     local timedTitle = timedControls:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     timedTitle:SetPoint("TOPLEFT", timedControls, "TOPLEFT", 14, -12)
+    timedTitle:SetWidth(240)
+    timedTitle:SetJustifyH("LEFT")
+    if timedTitle.SetWordWrap then timedTitle:SetWordWrap(false) end
     timedTitle:SetTextColor(1.0, 0.84, 0.30)
     f.timedTitle = timedTitle
 
     local timedRemText = timedControls:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     timedRemText:SetPoint("TOPRIGHT", timedControls, "TOPRIGHT", -14, -14)
+    timedRemText:SetWidth(180)
+    timedRemText:SetJustifyH("RIGHT")
+    if timedRemText.SetWordWrap then timedRemText:SetWordWrap(false) end
     f.timedRemText = timedRemText
 
     local timedSubText = timedControls:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -596,9 +793,22 @@ local function EnsureWindow()
     f.designControls = designControls
 
     local function onDesignStep(varIndex, delta)
+        GTV.TabardSync:CancelSeek(f.model)
+        seekSeq = seekSeq + 1
+        f.syncHint:Hide()
+        selectedDesignId = nil
+        previewLabel = nil
+        UpdateBanner()
+
         f.model:EnsureReady(false)
-        f.model:CycleVariation(varIndex, delta)
-        UpdateEditor2DFromModel()
+        pcall(f.model.CycleVariation, f.model, varIndex, delta)
+        local d = GTV.TabardSync:ReadModel(f.model)
+        if d then
+            currentDesign = GTV.TabardSync:CopyDesign(d)
+            f.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+            f.preview2D:SetDesign(d)
+        end
+        UI_MemberWindow:Refresh()
     end
 
     local labels = { GTV.L.CUST_1, GTV.L.CUST_2, GTV.L.CUST_3, GTV.L.CUST_4, GTV.L.CUST_5 }
@@ -624,9 +834,15 @@ local function EnsureWindow()
         local s = GTV.Protocol:GetSession()
         local sel = GetSelectedGuildDesign()
         local target = (s and s.design) or (sel and sel.design)
+        if not target then
+            local designs = GTV.Protocol:GetGuildDesigns()
+            if designs[1] then
+                target = designs[1].design
+            end
+        end
         if target then
             GTV:PlaySound("IG_MAINMENU_OPTION", 852)
-            SyncModelAnd2D(target, 0, 0)
+            DisplayDesign(target, previewLabel, 0, 0)
         end
     end)
 
@@ -636,14 +852,27 @@ local function EnsureWindow()
     randBtn:SetText(GTV.L.BTN_RANDOM)
     randBtn:SetScript("OnClick", function()
         GTV:PlaySound("GS_CHARACTER_CREATION_LOOK", 823)
+        GTV.TabardSync:CancelSeek(f.model)
+        seekSeq = seekSeq + 1
+        f.syncHint:Hide()
+        selectedDesignId = nil
+        previewLabel = nil
+        UpdateBanner()
+
         f.model:EnsureReady(false)
+        -- Single jump per axis (5 calls total instead of 90+ calls!) to keep 3D compositor crisp
+        local ranges = { 195, 16, 5, 16, 50 }
         for v = 1, 5 do
-            local steps = math.random(1, v == 1 and 40 or 12)
-            for _ = 1, steps do
-                f.model:CycleVariation(v, 1)
-            end
+            local step = math.random(1, ranges[v])
+            pcall(f.model.CycleVariation, f.model, v, step)
         end
-        UpdateEditor2DFromModel()
+        local d = GTV.TabardSync:ReadModel(f.model)
+        if d then
+            currentDesign = GTV.TabardSync:CopyDesign(d)
+            f.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+            f.preview2D:SetDesign(d)
+        end
+        UI_MemberWindow:Refresh()
     end)
 
     local noteBox = CreateFrame("EditBox", "GTVNoteEditBox", designControls, "InputBoxTemplate")
@@ -667,7 +896,7 @@ local function EnsureWindow()
     saveLocalBtn:SetPoint("LEFT", noteBox, "RIGHT", 8, 0)
     saveLocalBtn:SetText(GTV.L.BTN_SAVE_LOCAL)
     saveLocalBtn:SetScript("OnClick", function()
-        local design = GTV.TabardSync:ReadModel(f.model)
+        local design = GetCurrentEditorDesign()
         if not design then
             GTV:Print(GTV.L.SUGG_NO_DESIGN)
             ShowToast(GTV.L.SUGG_NO_DESIGN, 1.0, 0.65, 0.35)
@@ -688,7 +917,7 @@ local function EnsureWindow()
     submitBtn:SetText(GTV.L.BTN_SUBMIT_SUGG)
     ColorBtnText(submitBtn, 1.0, 0.88, 0.35)
     submitBtn:SetScript("OnClick", function()
-        local design = GTV.TabardSync:ReadModel(f.model)
+        local design = GetCurrentEditorDesign()
         if not design then
             GTV:Print(GTV.L.SUGG_NO_DESIGN)
             ShowToast(GTV.L.SUGG_NO_DESIGN, 1.0, 0.65, 0.35)
@@ -717,9 +946,13 @@ local function EnsureWindow()
     })
     rightPanel:SetSize(294, 432)
     rightPanel:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -80)
+    f.rightPanel = rightPanel
 
     local rightTitle = rightPanel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     rightTitle:SetPoint("TOPLEFT", rightPanel, "TOPLEFT", 10, -10)
+    rightTitle:SetWidth(274)
+    rightTitle:SetJustifyH("LEFT")
+    if rightTitle.SetWordWrap then rightTitle:SetWordWrap(false) end
     rightTitle:SetTextColor(1.0, 0.84, 0.30)
     f.rightTitle = rightTitle
 
@@ -727,6 +960,7 @@ local function EnsureWindow()
     gmSummaryText:SetPoint("TOPLEFT", rightTitle, "BOTTOMLEFT", 0, -2)
     gmSummaryText:SetWidth(274)
     gmSummaryText:SetJustifyH("LEFT")
+    if gmSummaryText.SetWordWrap then gmSummaryText:SetWordWrap(false) end
     gmSummaryText:Hide()
     f.gmSummaryText = gmSummaryText
 
@@ -746,11 +980,19 @@ local function EnsureWindow()
     emptyRight:SetJustifyH("CENTER")
     f.emptyRight = emptyRight
 
+    -- =====================================================================
+    -- INTEGRATED GM RESULTS TAB PANE (Embedded — ZERO overlapping popups!)
+    -- =====================================================================
+    if GTV.UI_GMMenu and GTV.UI_GMMenu.BuildPane then
+        f.gmPane = GTV.UI_GMMenu:BuildPane(f)
+    end
+
     win = f
-    StyleTabButton(tabLiveBtn, false)
-    StyleTabButton(tabTimedBtn, false)
-    StyleTabButton(tabDesignBtn, true)
-    StyleTabButton(tabSavedBtn, false)
+    StyleTabButton(tabLiveBtn, false, false)
+    StyleTabButton(tabTimedBtn, false, false)
+    StyleTabButton(tabDesignBtn, true, false)
+    StyleTabButton(tabSavedBtn, false, false)
+    StyleTabButton(gmMenuBtn, false, true)
     return f
 end
 
@@ -813,11 +1055,12 @@ local function AcquireRightRow(index)
 
     row.header = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     row.header:SetPoint("TOPLEFT", row.thumb, "TOPRIGHT", 8, -2)
-    row.header:SetWidth(92)
+    row.header:SetWidth(84)
     row.header:SetJustifyH("LEFT")
+    if row.header.SetWordWrap then row.header:SetWordWrap(false) end
 
     row.gmBadgeFrame = CreateFrame("Frame", nil, row)
-    row.gmBadgeFrame:SetSize(78, 18)
+    row.gmBadgeFrame:SetSize(74, 18)
     row.gmBadgeFrame:SetPoint("TOPRIGHT", row, "TOPRIGHT", -26, -4)
     row.gmBadgeFrame:EnableMouse(true)
 
@@ -827,16 +1070,17 @@ local function AcquireRightRow(index)
 
     row.note = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.note:SetPoint("TOPLEFT", row.header, "BOTTOMLEFT", 0, -2)
-    row.note:SetWidth(186)
+    row.note:SetWidth(184)
     row.note:SetJustifyH("LEFT")
     row.note:SetTextColor(0.82, 0.85, 0.92)
+    if row.note.SetWordWrap then row.note:SetWordWrap(false) end
 
     row.btn1 = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    row.btn1:SetSize(52, 20)
+    row.btn1:SetSize(50, 20)
     row.btn1:SetPoint("BOTTOMLEFT", row.thumb, "BOTTOMRIGHT", 8, 2)
 
     row.btn2 = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    row.btn2:SetSize(42, 20)
+    row.btn2:SetSize(40, 20)
     row.btn2:SetPoint("LEFT", row.btn1, "RIGHT", 3, 0)
 
     row.btn3 = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
@@ -844,7 +1088,7 @@ local function AcquireRightRow(index)
     row.btn3:SetPoint("LEFT", row.btn2, "RIGHT", 3, 0)
 
     row.btn4 = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-    row.btn4:SetSize(44, 20)
+    row.btn4:SetSize(45, 20)
     row.btn4:SetPoint("LEFT", row.btn3, "RIGHT", 3, 0)
 
     row.delBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
@@ -858,7 +1102,7 @@ local function AcquireRightRow(index)
 end
 
 local function RefreshRightList()
-    if not win then
+    if not win or activeTab == "GM" then
         return
     end
     for _, row in ipairs(rightRowPool) do
@@ -884,24 +1128,24 @@ local function RefreshRightList()
             row:SetPoint("TOPLEFT", win.scrollChild, "TOPLEFT", 2, y)
             row:SetBackdropBorderColor(0.40, 0.35, 0.22, 0.82)
             row.thumb:SetDesign(entry.design)
+            row.header:SetWidth(180)
             row.header:SetText(entry.name)
             row.gmBadge:SetText("")
             row.gmBadgeFrame:Hide()
             row.note:SetText("")
             row.delBtn:Hide()
 
-            row.btn1:SetSize(60, 20)
+            row.btn1:SetSize(58, 20)
             row.btn1:SetText(GTV.L.BTN_LOAD)
             ColorBtnText(row.btn1, 0.95, 0.95, 0.95)
             row.btn1:Show()
             row.btn1:Enable()
             row.btn1:SetScript("OnClick", function()
                 GTV:PlaySound("IG_MAINMENU_OPTION", 852)
-                SyncModelAnd2D(entry.design, 0, 0)
-                ShowToast(string.format(GTV.L.SAVED_LOADED, entry.name), 0.55, 0.85, 1.0)
+                LoadSavedDesign(entry)
             end)
 
-            row.btn2:SetSize(88, 20)
+            row.btn2:SetSize(92, 20)
             row.btn2:SetText(GTV.L.BTN_SUBMIT_SUGG)
             ColorBtnText(row.btn2, 1.0, 0.88, 0.35)
             row.btn2:Show()
@@ -939,6 +1183,7 @@ local function RefreshRightList()
     local designs = GTV.Protocol:GetGuildDesigns()
     win.rightTitle:SetText(string.format(GTV.L.TAB_SUGGESTIONS, #designs))
     if #designs == 0 then
+        win.gmSummaryText:Hide()
         win.emptyRight:SetText(GTV.L.SUGG_EMPTY)
         win.emptyRight:Show()
         win.scrollChild:SetHeight(120)
@@ -978,10 +1223,11 @@ local function RefreshRightList()
         end
 
         row.thumb:SetDesign(d.design)
+        local canDel = GTV.Protocol:CanDeleteDesign(d)
+        row.header:SetWidth(showGMCounts and 84 or (canDel and 160 or 182))
         row.header:SetText((isWinner and GTV.L.TIMED_WINNER_TAG or "") .. d.authorName)
         row.note:SetText(d.note ~= "" and ("\"" .. d.note .. "\"") or "")
 
-        local canDel = GTV.Protocol:CanDeleteDesign(d)
         if showGMCounts then
             local up, down = GTV.Protocol:GetDesignVotes(d.id)
             local totalV = up + down
@@ -1013,6 +1259,8 @@ local function RefreshRightList()
             row.delBtn:SetScript("OnClick", function()
                 if selectedDesignId == d.id then
                     selectedDesignId = nil
+                    previewLabel = nil
+                    UpdateBanner()
                 end
                 GTV.Protocol:DeleteGuildDesign(d.id)
                 GTV:PlaySound("IG_MAINMENU_OPTION_CHECKBOX_OFF", 857)
@@ -1024,7 +1272,7 @@ local function RefreshRightList()
 
         local myV = (not myBallot.abstained) and myBallot.votes[d.id] or nil
 
-        row.btn1:SetSize(52, 20)
+        row.btn1:SetSize(50, 20)
         row.btn1:SetText(GTV.L.BTN_PREVIEW)
         ColorBtnText(row.btn1, isSelected and 0.45 or 0.95, isSelected and 0.88 or 0.95, 1.0)
         row.btn1:Show()
@@ -1034,7 +1282,7 @@ local function RefreshRightList()
             SelectGuildDesign(d)
         end)
 
-        row.btn2:SetSize(42, 20)
+        row.btn2:SetSize(40, 20)
         row.btn2:SetText(GTV.L.VOTE_UP_SHORT)
         ColorBtnText(row.btn2, myV == "UP" and 0.30 or 0.85, myV == "UP" and 1.0 or 0.85, myV == "UP" and 0.42 or 0.85)
         row.btn2:Show()
@@ -1060,7 +1308,7 @@ local function RefreshRightList()
             end
         end)
 
-        row.btn4:SetSize(44, 20)
+        row.btn4:SetSize(45, 20)
         row.btn4:SetText(GTV.L.BTN_SAVE)
         ColorBtnText(row.btn4, 0.85, 0.88, 0.98)
         row.btn4:Show()
@@ -1093,12 +1341,15 @@ function UI_MemberWindow:Refresh()
 
     win.tabSavedBtn:SetText(string.format(GTV.L.TAB_SAVED, savedCount))
     win.tabTimedBtn:SetText(timedOpen and GTV.L.TAB_TIMED_ACTIVE or GTV.L.TAB_TIMED)
-    local isGMOrTest = GTV:IsGuildLeader() or GTV.Protocol:IsTestModeActive()
+    local isGMOrTest = GTV:CanSeeLeaderVotes()
     win.leaderPanelBtn:SetShown(isGMOrTest)
     win.gmMenuBtn:SetShown(isGMOrTest)
     if isGMOrTest then
         local _, voters = GTV.Protocol:GetBoardStats()
         win.gmMenuBtn:SetText(GTV.L.TAB_GM_MENU .. " (" .. tostring(voters) .. ")")
+    elseif activeTab == "GM" then
+        SetActiveTab("DESIGN")
+        return
     end
 
     if s and s.isTestMode then
@@ -1112,6 +1363,13 @@ function UI_MemberWindow:Refresh()
         win.statusText:SetText(string.format(GTV.L.STATUS_GUILD_BOARD, guildName))
     else
         win.statusText:SetText(GTV.L.STATUS_NO_GUILD)
+    end
+
+    if activeTab == "GM" then
+        if GTV.UI_GMMenu then
+            GTV.UI_GMMenu:Refresh()
+        end
+        return
     end
 
     -- Refresh Timed Poll bar
@@ -1157,33 +1415,14 @@ function UI_MemberWindow:Refresh()
     RefreshRightList()
 end
 
-function UI_MemberWindow:OpenTab(tabName)
+function UI_MemberWindow:OpenTab(tabName, explicitEntry)
     local f = EnsureWindow()
+    self:PositionWindow(false)
     f:Show()
-    SetActiveTab(tabName or "DESIGN")
-
-    C_Timer.After(0.05, function()
-        if not f:IsShown() then return end
-        f.model:EnsureReady(false)
-        if activeTab == "LIVE" then
-            local s = GTV.Protocol:GetSession()
-            if s and s.design then
-                SyncModelAnd2D(s.design, 0, 0)
-            else
-                UpdateEditor2DFromModel()
-            end
-        elseif activeTab == "TIMED" then
-            local designs = GTV.Protocol:GetGuildDesigns()
-            if designs[1] then
-                SelectGuildDesign(designs[1])
-            else
-                UpdateEditor2DFromModel()
-            end
-        else
-            UpdateEditor2DFromModel()
-        end
-        self:Refresh()
-    end)
+    if f.Raise then
+        f:Raise()
+    end
+    SetActiveTab(tabName or "DESIGN", explicitEntry)
 end
 
 function UI_MemberWindow:OpenLive()
@@ -1191,11 +1430,20 @@ function UI_MemberWindow:OpenLive()
 end
 
 function UI_MemberWindow:OpenAndPreviewDesign(entry)
-    local f = EnsureWindow()
-    f:Show()
-    SetActiveTab("LIVE")
-    if entry then
-        SelectGuildDesign(entry)
+    self:OpenTab("LIVE", entry)
+end
+
+function UI_MemberWindow:GetActiveTab()
+    return activeTab
+end
+
+function UI_MemberWindow:GetDisplayedDesign()
+    return currentDesign and GTV.TabardSync:CopyDesign(currentDesign) or nil
+end
+
+function UI_MemberWindow:Hide()
+    if win then
+        win:Hide()
     end
 end
 
@@ -1210,7 +1458,7 @@ GTV.Protocol:RegisterCallback(function(eventName, arg1, arg2, arg3, arg4)
     if eventName == "DESIGN_UPDATED" then
         local session, varIdx, delta, votesCleared = arg1, arg2, arg3, arg4
         if activeTab == "LIVE" and not selectedDesignId and session and session.design then
-            SyncModelAnd2D(session.design, varIdx, delta)
+            DisplayDesign(session.design, nil, varIdx, delta)
         end
         if votesCleared then
             ShowToast(GTV.L.VOTE_RESET_NOTICE, 1.0, 0.85, 0.35)

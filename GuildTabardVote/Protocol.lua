@@ -244,6 +244,9 @@ function Protocol:Init()
     local f = CreateFrame("Frame")
     f:RegisterEvent("CHAT_MSG_ADDON")
     f:SetScript("OnEvent", function(_, _, prefix, message, channel, sender)
+        if issecretvalue and (issecretvalue(prefix) or issecretvalue(message) or issecretvalue(channel) or issecretvalue(sender)) then
+            return
+        end
         if prefix ~= GTV.PREFIX then
             return
         end
@@ -657,8 +660,17 @@ function Protocol:GetBoardStats()
     for _, b in pairs(ballots) do
         if b.abstained then
             abstained = abstained + 1
-        elseif b.votes and next(b.votes) ~= nil then
-            voters = voters + 1
+        elseif b.votes then
+            local hasActiveVote = false
+            for did, v in pairs(b.votes) do
+                if (v == "UP" or v == "DOWN") and board.designById[did] then
+                    hasActiveVote = true
+                    break
+                end
+            end
+            if hasActiveVote then
+                voters = voters + 1
+            end
         end
     end
     return designCount, voters, abstained
@@ -826,8 +838,9 @@ function Protocol:AnnounceTimedPollWinner()
     end
     local label = (winner.note and winner.note ~= "") and winner.note or winner.id
     local text = string.format(GTV.L.TIMED_WINNER_CHAT, label, winner.authorName)
-    if not self:IsTestModeActive() and IsInGuild() and SendChatMessage then
-        pcall(SendChatMessage, "[GuildTabardVote] " .. text, "GUILD")
+    local sendChat = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
+    if not self:IsTestModeActive() and IsInGuild() and sendChat then
+        pcall(sendChat, "[GuildTabardVote] " .. text, "GUILD")
     else
         GTV:Print(text)
     end
@@ -1117,24 +1130,26 @@ end
 
 function Protocol:ApplyDesignToLeaderModel(design, onDone)
     local model = nil
-    if self.session and self.session.leaderModel then
+    if self.session and self.session.leaderModel and (not self.session.leaderModel.IsVisible or self.session.leaderModel:IsVisible()) then
         model = self.session.leaderModel
     elseif TabardFrame and TabardFrame:IsShown() and TabardModel then
         model = TabardModel
     elseif GTV.UI_LeaderPanel and GTV.UI_LeaderPanel.GetActiveModel then
         model = GTV.UI_LeaderPanel:GetActiveModel()
     end
-    if not model or not design then
+    if not model or not design or (model.IsVisible and not model:IsVisible()) then
         return false
     end
     if model.EnsureReady then
         model:EnsureReady(false)
     end
     GTV.TabardSync:SeekModel(model, design, nil, nil, function(ok)
-        if self:IsLeading() then
-            self:OnLeaderModelChanged(model, 0, 0, true)
+        if ok then
+            if self:IsLeading() then
+                self:OnLeaderModelChanged(model, 0, 0, true)
+            end
+            GTV:Print(GTV.L.SUGG_APPLIED)
         end
-        GTV:Print(GTV.L.SUGG_APPLIED)
         if onDone then
             onDone(ok)
         end

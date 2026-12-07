@@ -19,6 +19,10 @@ local function EnsureFrame()
     f:SetSize(392, 160)
     f:SetPoint("TOP", UIParent, "TOP", 0, -135)
     f:SetFrameStrata("DIALOG")
+    if f.SetToplevel then
+        f:SetToplevel(true)
+    end
+    f:EnableMouse(true)
     f:Hide()
     GTV:AttachDrag(f)
 
@@ -88,6 +92,7 @@ function UI_Prompt:ShowInvite(leaderName, sessionId)
     f.title:SetText(GTV.L.PROMPT_TITLE)
     f.body:SetText(string.format(GTV.L.PROMPT_BODY, leaderName))
     f:Show()
+    if f.Raise then f:Raise() end
     GTV:PlaySound("IG_QUEST_LIST_OPEN", 844)
 end
 
@@ -105,6 +110,7 @@ function UI_Prompt:ShowTimedInvite(leaderName, pollId, remainingText)
     f.title:SetText(GTV.L.PROMPT_TIMED_TITLE)
     f.body:SetText(string.format(GTV.L.PROMPT_TIMED_BODY, leaderName, remainingText or ""))
     f:Show()
+    if f.Raise then f:Raise() end
     GTV:PlaySound("IG_QUEST_LIST_OPEN", 844)
 end
 

@@ -1,7 +1,7 @@
 local ADDON_NAME, GTV = ...
 
 GTV.ADDON_NAME = ADDON_NAME
-GTV.VERSION = "0.4.0"
+GTV.VERSION = "0.5.0"
 GTV.PREFIX = "GTV1"
 GTV.MEDIA_PATH = "Interface\\AddOns\\GuildTabardVote\\Media\\"
 
@@ -265,6 +265,10 @@ function GTV:ShowUpdatePopup()
         f:SetSize(486, 206)
         f:SetPoint("CENTER")
         f:SetFrameStrata("DIALOG")
+        if f.SetToplevel then
+            f:SetToplevel(true)
+        end
+        f:EnableMouse(true)
         GTV:AttachDrag(f)
         if UISpecialFrames then
             table.insert(UISpecialFrames, "GuildTabardVoteUpdateFrame")
@@ -314,6 +318,7 @@ function GTV:ShowUpdatePopup()
     updateFrame.cmdBox:SetText(GTV.UPDATE_CMD)
     updateFrame.urlBox:SetText(GTV.RELEASES_URL)
     updateFrame:Show()
+    if updateFrame.Raise then updateFrame:Raise() end
     updateFrame.cmdBox:SetFocus()
     updateFrame.cmdBox:HighlightText()
     GTV:PlaySound("IG_MAINMENU_OPEN", 850)
@@ -431,12 +436,9 @@ local function HandleSlashCommand(msg)
         return
     end
 
-    -- Guild Master opens directly into the dedicated GM Results overview if designs already exist
+    -- Guild Master opens directly into the integrated GM Results tab if designs already exist (single window, zero overlap!)
     if GTV:IsGuildLeader() and #GTV.Protocol:GetGuildDesigns() > 0 then
-        GTV.UI_MemberWindow:OpenTab("DESIGN")
-        if GTV.UI_GMMenu then
-            GTV.UI_GMMenu:Open()
-        end
+        GTV.UI_MemberWindow:OpenTab("GM")
         return
     end
 
