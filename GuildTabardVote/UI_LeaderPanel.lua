@@ -98,7 +98,7 @@ end
 local function ReadLeaderCurrentDesign()
     local model = UI_LeaderPanel:GetActiveModel()
     if model and model.EnsureReady then
-        model:EnsureReady()
+        model:EnsureReady(false)
     end
     return GTV.TabardSync:ReadModel(model)
 end
@@ -181,14 +181,9 @@ local function EnsurePanel()
         end
     end)
 
-    local elapsedAcc = 0
-    f:SetScript("OnUpdate", function(_, elapsed)
-        elapsedAcc = elapsedAcc + elapsed
-        if elapsedAcc >= 15 then
-            elapsedAcc = 0
-            if leaderTab == "TIMED" then
-                UI_LeaderPanel:Refresh()
-            end
+    GTV:AttachSlowRefresh(f, 15, function()
+        if leaderTab == "TIMED" then
+            UI_LeaderPanel:Refresh()
         end
     end)
 
@@ -209,7 +204,7 @@ local function EnsurePanel()
     local function onStandaloneStep(varIndex, delta)
         GTV.TabardSync:CancelSeek(model)
         model:EnsureReady(false)
-        pcall(model.CycleVariation, model, varIndex, delta)
+        GTV.TabardSync:StepVariation(model, varIndex, delta)
         local d = GTV.TabardSync:ReadModel(model)
         if d then
             model.desiredDesign = GTV.TabardSync:CopyDesign(d)
@@ -281,7 +276,7 @@ local function EnsurePanel()
         else
             local targetModel = UI_LeaderPanel:GetActiveModel()
             if targetModel and targetModel.EnsureReady then
-                targetModel:EnsureReady()
+                targetModel:EnsureReady(false)
             end
             GTV.Protocol:StartLeaderSession(targetModel, not dockedToVendor, GTV.Protocol:IsTestModeActive())
         end

@@ -1,7 +1,7 @@
 local ADDON_NAME, GTV = ...
 
 GTV.ADDON_NAME = ADDON_NAME
-GTV.VERSION = "0.6.0"
+GTV.VERSION = "0.7.0"
 GTV.PREFIX = "GTV1"
 GTV.MEDIA_PATH = "Interface\\AddOns\\GuildTabardVote\\Media\\"
 
@@ -185,6 +185,46 @@ function GTV:AttachDrag(frame, handle, onDragStateChange)
     end)
     target:SetScript("OnDragStop", stopDrag)
     frame:HookScript("OnHide", stopDrag)
+end
+
+-- Zero-idle-overhead periodic refresh while a window is shown (no per-frame OnUpdate churn!)
+function GTV:AttachSlowRefresh(frame, interval, callback)
+    local ticker = nil
+    local fallbackGen = 0
+
+    local function stopTicker()
+        fallbackGen = fallbackGen + 1
+        if ticker and ticker.Cancel then
+            ticker:Cancel()
+        end
+        ticker = nil
+    end
+
+    local function startTicker()
+        stopTicker()
+        if C_Timer and C_Timer.NewTicker then
+            ticker = C_Timer.NewTicker(interval, function()
+                if not frame:IsShown() then
+                    stopTicker()
+                    return
+                end
+                callback()
+            end)
+        elseif C_Timer and C_Timer.After then
+            local myGen = fallbackGen
+            local function step()
+                if fallbackGen ~= myGen or not frame:IsShown() then
+                    return
+                end
+                callback()
+                C_Timer.After(interval, step)
+            end
+            C_Timer.After(interval, step)
+        end
+    end
+
+    frame:HookScript("OnShow", startTicker)
+    frame:HookScript("OnHide", stopTicker)
 end
 
 -- Hook Blizzard's TabardFrame & TabardModel safely (zero taint via hooksecurefunc)

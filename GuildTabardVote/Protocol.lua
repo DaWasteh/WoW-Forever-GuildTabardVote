@@ -1013,6 +1013,32 @@ function Protocol:StartLeaderSession(model, isStandalone, isTestMode)
         self:SendGuildBoardHello()
     end
     FireCallbacks("SESSION_STARTED", self.session)
+
+    -- If the leader's 3D TabardModel was still finishing async SetUnit("player") when the session opened,
+    -- broadcast the real initial tabard design as soon as ReadModel becomes valid!
+    if model and not GTV.TabardSync:IsValidDesign(design) then
+        local startedSession = self.session
+        local tries = 0
+        local function pollInitialLeaderDesign()
+            if self.session ~= startedSession or not self:IsLeading() then
+                return
+            end
+            if GTV.TabardSync:IsValidDesign(startedSession.design) then
+                return
+            end
+            local readyDesign = GTV.TabardSync:ReadModel(model)
+            if GTV.TabardSync:IsValidDesign(readyDesign) then
+                self:OnLeaderModelChanged(model, 0, 0, true)
+                return
+            end
+            tries = tries + 1
+            if tries < 20 then
+                C_Timer.After(0.06, pollInitialLeaderDesign)
+            end
+        end
+        C_Timer.After(0.06, pollInitialLeaderDesign)
+    end
+
     return true
 end
 

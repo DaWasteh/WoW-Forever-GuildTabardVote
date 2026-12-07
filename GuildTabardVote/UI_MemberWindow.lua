@@ -132,13 +132,9 @@ local function DisplayDesign(targetDesign, bannerText, hintVar, hintDelta, isRet
     local mySeek = seekSeq
 
     win.model:EnsureReady(false)
-    win.syncHint:Show()
-    GTV.TabardSync:SeekModel(win.model, currentDesign, hintVar or 0, hintDelta or 0, function(ok)
-        if not win or seekSeq ~= mySeek then
+    GTV.TabardSync:SeekModel(win.model, currentDesign, hintVar or 0, hintDelta or 0, function(ok, cancelled)
+        if not win or seekSeq ~= mySeek or cancelled then
             return
-        end
-        if win.syncHint then
-            win.syncHint:Hide()
         end
         if not ok and not isRetry and win:IsShown() and win.stage:IsShown() and currentDesign then
             local retryTarget = GTV.TabardSync:CopyDesign(currentDesign)
@@ -448,14 +444,9 @@ local function EnsureWindow()
         end
     end)
 
-    local acc = 0
-    f:SetScript("OnUpdate", function(_, elapsed)
-        acc = acc + elapsed
-        if acc >= 15 then
-            acc = 0
-            if activeTab == "TIMED" or activeTab == "GM" then
-                UI_MemberWindow:Refresh()
-            end
+    GTV:AttachSlowRefresh(f, 15, function()
+        if activeTab == "TIMED" or activeTab == "GM" then
+            UI_MemberWindow:Refresh()
         end
     end)
 
@@ -593,6 +584,12 @@ local function EnsureWindow()
     syncHint:SetText(GTV.L.STATUS_SYNCING)
     syncHint:Hide()
     f.syncHint = syncHint
+
+    model.onSeekStateChanged = function(isSeeking)
+        if f.syncHint then
+            f.syncHint:SetShown(isSeeking and true or false)
+        end
+    end
 
     local previewBox = GTV:CreateBackdropFrame(stage, nil, {
         bgColor = { 0.07, 0.08, 0.12, 0.92 },
@@ -806,7 +803,7 @@ local function EnsureWindow()
         UpdateBanner()
 
         f.model:EnsureReady(false)
-        pcall(f.model.CycleVariation, f.model, varIndex, delta)
+        GTV.TabardSync:StepVariation(f.model, varIndex, delta)
         local d = GTV.TabardSync:ReadModel(f.model)
         if d then
             currentDesign = GTV.TabardSync:CopyDesign(d)

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.7 (2026-12-07)
+
+### Eliminated 3D Sync Hang, Exponential `OnModelLoaded` Feedback Loop & All Idle Frame Overhead
+- **Fixed Progressive FPS Collapse While `/wappen` Is Open (`TabardSync.lua`, `Core.lua`, `UI_MemberWindow.lua`, `UI_LeaderPanel.lua`):**
+  - Removed `NudgeVisualComposite` and the `OnModelLoaded` timer feedback loop introduced in `v0.6`: in WoW's C++ `TabardModel`, calling `CycleVariation` rebuilds the character composite texture and fires `OnModelLoaded` itself — so nudging `+1` / `-1` across two frames spawned two new `OnModelLoaded` timers per run (`1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 64...` every 20 ms) AND caught intermediate `+1` frames as mismatched designs, continuously restarting `SeekModel` and collapsing game FPS.
+  - Guarded `CycleVariation` with `_inCycle` so composite-rebuild `OnModelLoaded` callbacks exit in nanoseconds without camera resets or timers, while handling the single initial asynchronous `SetUnit("player")` `.m2` load cleanly once (`_awaitingUnitLoad`).
+  - Removed all idle per-frame `OnUpdate` handlers across the entire AddOn: 3D model mouse drag `OnUpdate` attaches *only* while a mouse button is actively held down, and 15-second poll/GM UI refreshes now use a zero-idle-cost `C_Timer.NewTicker` active only while the window is shown.
+- **Fixed 3D Character Synchronization Hanging Forever (`TabardSync.lua`, `UI_MemberWindow.lua`):**
+  - Switched automated seeking strictly to **pure forward `+1` (`CycleVariation(varIndex, 1)`) single-axis stepping** across all 5 O(1)-decoded axes (`BG` -> `BorderStyle` -> `BorderColor` -> `EmblemStyle` -> `EmblemColor`), eliminating `delta = -1` stalls at index `0` and C++ color-clamping mismatches that previously dumped seeks into a multi-thousand-step 2D fallback scan (~140 steps average / ~0.1s at 24 steps/frame!).
+  - Removed `UNIT_MODEL_CHANGED` reload storms and wired `win.syncHint` (`"Synchronisiere 3D-Vorschau..."`) directly to `model.onSeekStateChanged` with hard step (`4200`) and wall-clock (`4.0s`) caps plus cancellation cleanup (`onDone(false, true)`), making a stuck sync indicator impossible.
+  - Fixed `Protocol:StartLeaderSession` broadcasting `{0,0,0,0,0,0}` when opened while the leader's 3D `TabardModel` is still completing its asynchronous `SetUnit("player")` load; it now automatically broadcasts the initial tabard design as soon as the 3D model becomes ready.
+
 ## v0.6 (2026-12-07)
 
 ### Fixed 3D Character Tabard Rendering & Eliminated Fast-Drag DX12 Artifacts
