@@ -97,6 +97,12 @@ end
 
 local function ReadLeaderCurrentDesign()
     local model = UI_LeaderPanel:GetActiveModel()
+    if model and GTV.TabardSync:IsModelSeeking(model) then
+        local tgt = GTV.TabardSync:GetSeekTarget(model)
+        if GTV.TabardSync:IsValidDesign(tgt) then
+            return GTV.TabardSync:CopyDesign(tgt)
+        end
+    end
     if model and model.EnsureReady then
         model:EnsureReady(false)
     end
@@ -203,11 +209,11 @@ local function EnsurePanel()
 
     local function onStandaloneStep(varIndex, delta)
         GTV.TabardSync:CancelSeek(model)
-        model:EnsureReady(false)
-        GTV.TabardSync:StepVariation(model, varIndex, delta)
-        local d = GTV.TabardSync:ReadModel(model)
+        local base = model.desiredDesign or GTV.TabardSync:ReadModel(model)
+        local d = GTV.TabardSync:StepDesign(base, varIndex, delta, model)
         if d then
             model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+            model:ReloadAndSeek(d, varIndex, delta, nil, 0.16)
         end
         GTV.Protocol:OnLeaderModelChanged(model, varIndex, delta)
     end

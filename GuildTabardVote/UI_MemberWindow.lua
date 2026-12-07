@@ -131,8 +131,7 @@ local function DisplayDesign(targetDesign, bannerText, hintVar, hintDelta, isRet
     seekSeq = seekSeq + 1
     local mySeek = seekSeq
 
-    win.model:EnsureReady(false)
-    GTV.TabardSync:SeekModel(win.model, currentDesign, hintVar or 0, hintDelta or 0, function(ok, cancelled)
+    win.model:ReloadAndSeek(currentDesign, hintVar or 0, hintDelta or 0, function(ok, cancelled)
         if not win or seekSeq ~= mySeek or cancelled then
             return
         end
@@ -165,7 +164,7 @@ local function GetCurrentEditorDesign()
     return nil
 end
 
-local function SyncInitialModelIfNeeded(myOpenSeq)
+local function SyncInitialModelIfNeeded(myOpenSeq, tries)
     if not win or not win:IsShown() or not win.stage:IsShown() then
         return
     end
@@ -176,8 +175,7 @@ local function SyncInitialModelIfNeeded(myOpenSeq)
         return
     end
     if currentDesign then
-        local cur = GTV.TabardSync:ReadModel(win.model)
-        if not cur or not GTV.TabardSync:DesignsEqual(cur, currentDesign) then
+        if not win.model:IsDesignBaked(currentDesign) then
             DisplayDesign(currentDesign, previewLabel, 0, 0)
         else
             win.preview2D:SetDesign(currentDesign)
@@ -188,7 +186,12 @@ local function SyncInitialModelIfNeeded(myOpenSeq)
     if d then
         currentDesign = GTV.TabardSync:CopyDesign(d)
         win.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+        win.model.lastBakedDesign = GTV.TabardSync:CopyDesign(d)
         win.preview2D:SetDesign(d)
+    elseif (tries or 0) < 10 then
+        C_Timer.After(0.06, function()
+            SyncInitialModelIfNeeded(myOpenSeq, (tries or 0) + 1)
+        end)
     end
 end
 
@@ -279,9 +282,8 @@ local function SetActiveTab(tabName, explicitEntry)
             selectedDesignId = nil
             DisplayDesign(s.design, nil, 0, 0)
         elseif sel then
-            local cur = GTV.TabardSync:ReadModel(win.model)
             if not currentDesign or not GTV.TabardSync:DesignsEqual(currentDesign, sel.design)
-                or (not GTV.TabardSync:IsModelSeeking(win.model) and (not cur or not GTV.TabardSync:DesignsEqual(cur, sel.design))) then
+                or (not GTV.TabardSync:IsModelSeeking(win.model) and not win.model:IsDesignBaked(sel.design)) then
                 SelectGuildDesign(sel)
             else
                 UpdateBanner()
@@ -292,16 +294,14 @@ local function SetActiveTab(tabName, explicitEntry)
                 SelectGuildDesign(designs[1])
             else
                 UpdateBanner()
-                win.model:EnsureReady(false)
-                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
+                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq, 0) end)
             end
         end
     elseif activeTab == "TIMED" then
         local sel = GetSelectedGuildDesign()
         if sel then
-            local cur = GTV.TabardSync:ReadModel(win.model)
             if not currentDesign or not GTV.TabardSync:DesignsEqual(currentDesign, sel.design)
-                or (not GTV.TabardSync:IsModelSeeking(win.model) and (not cur or not GTV.TabardSync:DesignsEqual(cur, sel.design))) then
+                or (not GTV.TabardSync:IsModelSeeking(win.model) and not win.model:IsDesignBaked(sel.design)) then
                 SelectGuildDesign(sel)
             else
                 UpdateBanner()
@@ -312,24 +312,19 @@ local function SetActiveTab(tabName, explicitEntry)
                 SelectGuildDesign(designs[1])
             else
                 UpdateBanner()
-                win.model:EnsureReady(false)
-                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
+                C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq, 0) end)
             end
         end
     else
         -- DESIGN or SAVED: NEVER cancel an active seek! Preserve whatever design was loaded or edited.
         UpdateBanner()
-        win.model:EnsureReady(false)
         if currentDesign then
             win.preview2D:SetDesign(currentDesign)
-            if not GTV.TabardSync:IsModelSeeking(win.model) then
-                local cur = GTV.TabardSync:ReadModel(win.model)
-                if not cur or not GTV.TabardSync:DesignsEqual(cur, currentDesign) then
-                    DisplayDesign(currentDesign, previewLabel, 0, 0)
-                end
+            if not GTV.TabardSync:IsModelSeeking(win.model) and not win.model:IsDesignBaked(currentDesign) then
+                DisplayDesign(currentDesign, previewLabel, 0, 0)
             end
         else
-            C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq) end)
+            C_Timer.After(0.06, function() SyncInitialModelIfNeeded(mySeq, 0) end)
         end
     end
 
@@ -797,18 +792,17 @@ local function EnsureWindow()
     local function onDesignStep(varIndex, delta)
         GTV.TabardSync:CancelSeek(f.model)
         seekSeq = seekSeq + 1
-        f.syncHint:Hide()
         selectedDesignId = nil
         previewLabel = nil
         UpdateBanner()
 
-        f.model:EnsureReady(false)
-        GTV.TabardSync:StepVariation(f.model, varIndex, delta)
-        local d = GTV.TabardSync:ReadModel(f.model)
+        local base = currentDesign or GTV.TabardSync:ReadModel(f.model)
+        local d = GTV.TabardSync:StepDesign(base, varIndex, delta, f.model)
         if d then
             currentDesign = GTV.TabardSync:CopyDesign(d)
             f.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
             f.preview2D:SetDesign(d)
+            f.model:ReloadAndSeek(currentDesign, varIndex, delta, nil, 0.16)
         end
         UI_MemberWindow:Refresh()
     end

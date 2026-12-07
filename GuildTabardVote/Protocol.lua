@@ -1108,8 +1108,9 @@ function Protocol:OnLeaderModelChanged(model, varIndex, delta, forceImmediate)
         if not p or not self:IsLeading() then
             return
         end
-        local design = GTV.TabardSync:ReadModel(p.model)
-        if not design then
+        local design = (GTV.TabardSync:IsModelSeeking(p.model) and GTV.TabardSync:GetSeekTarget(p.model))
+            or GTV.TabardSync:ReadModel(p.model)
+        if not design or not GTV.TabardSync:IsValidDesign(design) then
             return
         end
         local s = self.session
@@ -1166,10 +1167,10 @@ function Protocol:ApplyDesignToLeaderModel(design, onDone)
     if not model or not design or (model.IsVisible and not model:IsVisible()) then
         return false
     end
-    if model.EnsureReady then
-        model:EnsureReady(false)
-    end
-    GTV.TabardSync:SeekModel(model, design, nil, nil, function(ok)
+    local function onSeekFinished(ok, cancelled)
+        if cancelled then
+            return
+        end
         if ok then
             if self:IsLeading() then
                 self:OnLeaderModelChanged(model, 0, 0, true)
@@ -1179,7 +1180,16 @@ function Protocol:ApplyDesignToLeaderModel(design, onDone)
         if onDone then
             onDone(ok)
         end
-    end)
+    end
+
+    if model.ReloadAndSeek then
+        model:ReloadAndSeek(design, 0, 0, onSeekFinished)
+    else
+        if model.EnsureReady then
+            model:EnsureReady(false)
+        end
+        GTV.TabardSync:SeekModel(model, design, nil, nil, onSeekFinished)
+    end
     return true
 end
 

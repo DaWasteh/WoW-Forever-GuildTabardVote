@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.8 (2026-12-07)
+
+### Automatic 3D Character Tabard Preview Without Manual Reset
+- **Automatic 3D Torso Texture Bake on `"Ansehen"`, `"3D ansehen"`, `"Laden"`, `"Zufällig"`, and Designer Edits (`TabardSync.lua`, `UI_MemberWindow.lua`, `UI_LeaderPanel.lua`, `Protocol.lua`):**
+  - Root cause: In WoW: Forever `1.60.1`, a standalone `TabardModel` outside an NPC Guild Registrar (`OPEN_TABARD_FRAME`) interaction updates its internal FileDataID getters on `CycleVariation`, while only uploading a freshly baked 3D character torso composite texture as part of a `SetUnit("player")` + `InitializeTabardColors()` load cycle (which is why pressing `"Ansehen"` followed by `"Reset"` loaded the tabard onto the 3D character in `v0.7`).
+  - Added `model:ReloadAndSeek(...)` and `model:IsDesignBaked(...)`: clicking **`"Ansehen"`**, **`"3D ansehen"`** (GM tab), **`"Laden"`** (Saved designs), **`"Zufällig"`**, **`"Aktuelles laden"`**, or **`"Übernehmen"`** (standalone Leader Panel) now automatically runs the proven `SetUnit("player")` + `InitializeTabardColors()` + `+1` `SeekModel` bake pipeline (~0.1 s, zero idle `OnUpdate` overhead) while **preserving your current 3D camera rotation, zoom, and pan** — no manual `"Reset"` click required!
+  - Deferred initial 3D bake by 1 render tick (`30 ms`) when the 3D stage transitions from hidden to visible so WoW's DX12 viewport layout is live on screen before baking, and coalesced rapid multi-clicks cleanly.
+  - Added O(1) pure-Lua `TabardSync:StepDesign` for the Designer `<` / `>` arrows so rapid arrow clicks update the 2D preview instantaneously (`0 ms`, zero lost clicks) and automatically bake onto the 3D character `160 ms` after your last click.
+
 ## v0.7 (2026-12-07)
 
 ### Eliminated 3D Sync Hang, Exponential `OnModelLoaded` Feedback Loop & All Idle Frame Overhead

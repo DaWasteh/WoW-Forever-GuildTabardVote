@@ -85,27 +85,94 @@ function TabardSync:DecodeEmblem(ue)
     return nil, nil
 end
 
-function TabardSync:MakeRandomDesign()
-    local bg = math.random(0, 50)
+function TabardSync:EncodeBackground(bg)
+    bg = (tonumber(bg) or 0) % 51
     local ub = 180061 + 2 * bg
-    local bStyle = math.random(0, 5)
-    local bCol = math.random(0, 16)
-    local ubo = 180163 + 34 * bStyle + 2 * bCol
-    local eStyle = math.random(0, 195)
-    local eCol = math.random(0, 16)
-    local ue = 180399
+    return ub, ub - 1
+end
+
+function TabardSync:EncodeBorder(style, color)
+    style = tonumber(style) or 0
+    color = tonumber(color) or 0
+    if style >= 6 and style <= 9 then
+        color = color % 4
+        local ubo = 180367 + 8 * (style - 6) + 2 * color
+        return ubo, ubo - 1
+    end
+    style = style % 6
+    color = color % 17
+    local ubo = 180163 + 34 * style + 2 * color
+    return ubo, ubo - 1
+end
+
+function TabardSync:EncodeEmblem(style, color)
+    style = (tonumber(style) or 0) % 196
+    color = (tonumber(color) or 0) % 17
     for i = 1, #EMBLEM_RUNS do
         local r = EMBLEM_RUNS[i]
-        if eStyle >= r[1] and eStyle <= r[2] then
-            ue = r[3] + (eStyle - r[1]) * 34 + 2 * eCol
-            break
+        if style >= r[1] and style <= r[2] then
+            local ue = r[3] + (style - r[1]) * 34 + 2 * color
+            return ue, ue - 1
         end
     end
+    return 180399, 180398
+end
+
+function TabardSync:MakeRandomDesign()
+    local ub, lb = self:EncodeBackground(math.random(0, 50))
+    local ubo, lbo = self:EncodeBorder(math.random(0, 5), math.random(0, 16))
+    local ue, le = self:EncodeEmblem(math.random(0, 195), math.random(0, 16))
     return {
-        ub = ub, lb = ub - 1,
-        ubo = ubo, lbo = ubo - 1,
-        ue = ue, le = ue - 1,
+        ub = ub, lb = lb,
+        ubo = ubo, lbo = lbo,
+        ue = ue, le = le,
     }
+end
+
+-- Instant O(1) pure-Lua single-step design transition for Designer < / > arrows!
+-- Never loses rapid clicks while the 3D model is reloading, with fallback to CycleVariation for custom FileDataIDs.
+function TabardSync:StepDesign(baseDesign, varIdx, delta, fallbackModel)
+    local step = (tonumber(delta) or 1) >= 0 and 1 or -1
+    if self:IsValidDesign(baseDesign) then
+        local d = self:CopyDesign(baseDesign)
+        if varIdx == 1 or varIdx == 2 then
+            local eStyle, eCol = self:DecodeEmblem(d.ue)
+            if eStyle ~= nil and eCol ~= nil then
+                if varIdx == 1 then
+                    eStyle = (eStyle + step) % 196
+                else
+                    eCol = (eCol + step) % 17
+                end
+                d.ue, d.le = self:EncodeEmblem(eStyle, eCol)
+                return d
+            end
+        elseif varIdx == 3 or varIdx == 4 then
+            local bStyle, bCol = self:DecodeBorder(d.ubo)
+            if bStyle ~= nil and bCol ~= nil then
+                if varIdx == 3 then
+                    local maxStyles = (bStyle >= 6) and 10 or 6
+                    bStyle = (bStyle + step) % maxStyles
+                else
+                    local maxCols = (bStyle >= 6) and 4 or 17
+                    bCol = (bCol + step) % maxCols
+                end
+                d.ubo, d.lbo = self:EncodeBorder(bStyle, bCol)
+                return d
+            end
+        elseif varIdx == 5 then
+            local bg = self:DecodeBackground(d.ub)
+            if bg ~= nil then
+                d.ub, d.lb = self:EncodeBackground((bg + step) % 51)
+                return d
+            end
+        end
+    end
+
+    if fallbackModel then
+        self:StepVariation(fallbackModel, varIdx, step)
+        return self:ReadModel(fallbackModel)
+    end
+    return baseDesign and self:CopyDesign(baseDesign) or nil
 end
 
 local function SafeNumber(val)
@@ -194,11 +261,11 @@ local function NotifySeekState(model, isSeeking)
 end
 
 function TabardSync:IsModelSeeking(model)
-    return activeSeeks[model] ~= nil
+    return (model and (activeSeeks[model] ~= nil or model._pendingReloadTimer ~= nil)) or false
 end
 
 function TabardSync:GetSeekTarget(model)
-    local job = activeSeeks[model]
+    local job = model and activeSeeks[model] or nil
     if job and job.target then
         return job.target
     end
@@ -206,6 +273,23 @@ function TabardSync:GetSeekTarget(model)
 end
 
 function TabardSync:CancelSeek(model)
+    if not model then
+        return
+    end
+    if model._pendingReloadTimer then
+        if model._pendingReloadTimer.Cancel then
+            model._pendingReloadTimer:Cancel()
+        end
+        model._pendingReloadTimer = nil
+        local pendingDone = model._pendingReloadOnDone
+        model._pendingReloadOnDone = nil
+        if not activeSeeks[model] then
+            NotifySeekState(model, false)
+        end
+        if pendingDone then
+            pendingDone(false, true)
+        end
+    end
     local job = activeSeeks[model]
     if not job then
         return
@@ -410,8 +494,14 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone)
             activeSeeks[model] = nil
             NotifySeekState(model, false)
         end
-        if success and model.ApplyCamera then
-            model:ApplyCamera()
+        if success then
+            if model._freshBakeArmed then
+                model.lastBakedDesign = TabardSync:CopyDesign(tgt)
+                model._freshBakeArmed = false
+            end
+            if model.ApplyCamera then
+                model:ApplyCamera()
+            end
         end
         if model == TabardModel and TabardFrame_UpdateTextures then
             pcall(TabardFrame_UpdateTextures)
@@ -817,11 +907,20 @@ function TabardSync:Create3DModel(parent, width, height)
     model.unitLoaded = false
     model.unitSetAt = 0
     model.desiredDesign = nil
+    model.lastBakedDesign = nil
+    model._freshBakeArmed = false
+    model._justShownAt = -1
+    model._resumingFromDrag = false
+    model._wasBakingDuringDrag = false
+    model._onShowTimer = nil
+    model._pendingReloadTimer = nil
+    model._pendingReloadOnDone = nil
+    model._reloadTimerSeq = 0
     model._dragPaused = false
     model._inSetUnit = false
     model._inCycle = false
     model._awaitingUnitLoad = false
-    model._lastSetUnitAt = 0
+    model._lastSetUnitAt = -10
 
     local function safeSetRotation(rad)
         if not model.SetRotation then
@@ -894,6 +993,15 @@ function TabardSync:Create3DModel(parent, width, height)
         end
     end
 
+    local function cancelOnShowTimer()
+        if model._onShowTimer then
+            if model._onShowTimer.Cancel then
+                model._onShowTimer:Cancel()
+            end
+            model._onShowTimer = nil
+        end
+    end
+
     local function ensureUnit(forceRefresh)
         if not model:IsVisible() or model._dragPaused or model._inSetUnit then
             return
@@ -903,6 +1011,8 @@ function TabardSync:Create3DModel(parent, width, height)
             model.unitInitialized = true
             model.unitLoaded = false
             model._awaitingUnitLoad = true
+            model._freshBakeArmed = true
+            model.lastBakedDesign = nil
             model.unitSetAt = now
             model._lastSetUnitAt = now
             model._inSetUnit = true
@@ -916,6 +1026,78 @@ function TabardSync:Create3DModel(parent, width, height)
         end
     end
 
+    -- Automatically executes the exact proven "Reset" composite-bake pipeline (SetUnit + InitializeTabardColors + SeekModel)
+    -- while preserving the user's current camera rotation, zoom, and pan!
+    -- In WoW: Forever 1.60.1, standalone TabardModels outside an NPC Guild Registrar session only bake a new tabard
+    -- texture onto the 3D character torso as part of a fresh SetUnit("player") + InitializeTabardColors() cycle.
+    local function reloadAndSeekModel(target, hintVar, hintDelta, onDone, delayOverride)
+        if not target or not TabardSync:IsValidDesign(target) then
+            if onDone then onDone(false, false) end
+            return
+        end
+        cancelOnShowTimer()
+        model.desiredDesign = TabardSync:CopyDesign(target)
+        TabardSync:CancelSeek(model)
+
+        if not model:IsVisible() or model._dragPaused then
+            if onDone then onDone(false, true) end
+            return
+        end
+
+        local now = GetTime and GetTime() or 0
+        local justShown = (now > 0 and model._justShownAt == now)
+        local sinceLastSetUnit = now - (model._lastSetUnitAt or -10)
+        local delay = delayOverride or 0
+        if delay <= 0 then
+            if justShown then
+                -- Defer 1 render tick when the 3D stage just transitioned from hidden to shown so DX12 layout is ready
+                delay = 0.03
+            elseif sinceLastSetUnit < 0.08 then
+                -- Coalesce rapid multi-clicks cleanly into a single SetUnit + bake
+                delay = 0.08 - sinceLastSetUnit
+            end
+        end
+
+        local tgtCopy = TabardSync:CopyDesign(target)
+        local function executeReloadAndSeek()
+            model._pendingReloadTimer = nil
+            model._pendingReloadOnDone = nil
+            if not model:IsVisible() or model._dragPaused then
+                NotifySeekState(model, false)
+                if onDone then onDone(false, true) end
+                return
+            end
+            model.desiredDesign = TabardSync:CopyDesign(tgtCopy)
+            ensureUnit(true)
+            TabardSync:SeekModel(model, tgtCopy, hintVar or 0, hintDelta or 0, onDone)
+        end
+
+        if delay > 0 and C_Timer and (C_Timer.NewTimer or C_Timer.After) then
+            NotifySeekState(model, true)
+            model._pendingReloadOnDone = onDone
+            if C_Timer.NewTimer then
+                model._pendingReloadTimer = C_Timer.NewTimer(delay, executeReloadAndSeek)
+            else
+                local seq = (model._reloadTimerSeq or 0) + 1
+                model._reloadTimerSeq = seq
+                model._pendingReloadTimer = {
+                    Cancel = function()
+                        if model._reloadTimerSeq == seq then
+                            model._reloadTimerSeq = seq + 1
+                        end
+                    end,
+                }
+                C_Timer.After(delay, function()
+                    if model._reloadTimerSeq == seq then
+                        executeReloadAndSeek()
+                    end
+                end)
+            end
+        else
+            executeReloadAndSeek()
+        end
+    end
+
     local function forceReloadModel(preserveDesign)
         if not model:IsVisible() or model._dragPaused or model._inSetUnit then
             return
@@ -925,13 +1107,12 @@ function TabardSync:Create3DModel(parent, width, height)
             target = TabardSync:ReadModel(model)
         end
         if target and TabardSync:IsValidDesign(target) then
-            model.desiredDesign = TabardSync:CopyDesign(target)
+            reloadAndSeekModel(target, 0, 0, nil, 0)
+            return
         end
+        cancelOnShowTimer()
         TabardSync:CancelSeek(model)
         ensureUnit(true)
-        if model.desiredDesign then
-            TabardSync:SeekModel(model, model.desiredDesign, 0, 0)
-        end
     end
 
     function model:EnsureReady(forceRefresh)
@@ -943,11 +1124,27 @@ function TabardSync:Create3DModel(parent, width, height)
     function model:ForceReload(preserveDesign)
         forceReloadModel(preserveDesign)
     end
+    function model:ReloadAndSeek(target, hintVar, hintDelta, onDone, delayOverride)
+        reloadAndSeekModel(target, hintVar, hintDelta, onDone, delayOverride)
+    end
+    function model:IsDesignBaked(target)
+        if not target or not self.unitInitialized or not self.unitLoaded or not self.lastBakedDesign then
+            return false
+        end
+        if not TabardSync:DesignsEqual(self.lastBakedDesign, target) then
+            return false
+        end
+        local cur = TabardSync:ReadModel(self)
+        return cur ~= nil and TabardSync:DesignsEqual(cur, target)
+    end
 
     -- Pause / resume the 3D viewport while dragging the parent window across the screen
     function model:SetWindowDragging(isDragging)
         if isDragging then
             if not self._dragPaused then
+                self._wasBakingDuringDrag = TabardSync:IsModelSeeking(self)
+                TabardSync:CancelSeek(self)
+                cancelOnShowTimer()
                 self._dragPaused = true
                 self._wasShownBeforeDrag = self:IsShown()
                 if self._wasShownBeforeDrag then
@@ -958,7 +1155,9 @@ function TabardSync:Create3DModel(parent, width, height)
             if self._dragPaused then
                 self._dragPaused = false
                 if self._wasShownBeforeDrag then
+                    self._resumingFromDrag = true
                     self:Show()
+                    self._resumingFromDrag = false
                     if self.ZeroCachedCenterXY then
                         pcall(self.ZeroCachedCenterXY, self)
                     end
@@ -966,22 +1165,53 @@ function TabardSync:Create3DModel(parent, width, height)
                         pcall(self.RefreshCamera, self)
                     end
                     applyCamera()
-                    restoreDesiredIfNeeded()
+                    if self.desiredDesign and TabardSync:IsValidDesign(self.desiredDesign) then
+                        if self._wasBakingDuringDrag or not self:IsDesignBaked(self.desiredDesign) then
+                            reloadAndSeekModel(self.desiredDesign, 0, 0, nil, 0.02)
+                        end
+                    elseif not self.unitInitialized then
+                        ensureUnit(true)
+                    end
+                    self._wasBakingDuringDrag = false
                 end
             end
         end
     end
 
     model:SetScript("OnShow", function()
-        if model._dragPaused then
+        if model._dragPaused or model._resumingFromDrag then
             return
         end
-        ensureUnit(false)
+        model._justShownAt = GetTime and GetTime() or 0
         applyCamera()
-        restoreDesiredIfNeeded()
+        cancelOnShowTimer()
+        local function initAfterShow()
+            model._onShowTimer = nil
+            if not model:IsVisible() or model._dragPaused then
+                return
+            end
+            if TabardSync:IsModelSeeking(model) then
+                return
+            end
+            if model.desiredDesign and TabardSync:IsValidDesign(model.desiredDesign) then
+                if not model:IsDesignBaked(model.desiredDesign) then
+                    reloadAndSeekModel(model.desiredDesign, 0, 0, nil, 0)
+                end
+            elseif not model.unitInitialized then
+                ensureUnit(true)
+            end
+        end
+        if C_Timer and C_Timer.NewTimer then
+            model._onShowTimer = C_Timer.NewTimer(0.03, initAfterShow)
+        elseif C_Timer and C_Timer.After then
+            C_Timer.After(0.03, initAfterShow)
+        else
+            initAfterShow()
+        end
     end)
 
     model:SetScript("OnHide", function()
+        cancelOnShowTimer()
         if not model._dragPaused and not model.unitLoaded then
             model.unitInitialized = false
         end
@@ -1036,8 +1266,13 @@ function TabardSync:Create3DModel(parent, width, height)
             return
         end
         model._lastSetUnitAt = now
+        model._freshBakeArmed = true
+        model.lastBakedDesign = nil
         model._inSetUnit = true
         pcall(model.SetUnit, model, "player")
+        if model.InitializeTabardColors then
+            pcall(model.InitializeTabardColors, model)
+        end
         model._inSetUnit = false
         applyCamera()
         if model.desiredDesign and not TabardSync:IsModelSeeking(model) then
