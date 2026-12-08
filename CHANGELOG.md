@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9 (2026-12-08)
+
+### Synchronized Same-Click 2D & 3D Tabard Loading
+- **Fixed 3D Preview Lagging One Click Behind 2D Preview on `"Laden"` & Design Switches (`TabardSync.lua`, `UI_MemberWindow.lua`, `UI_LeaderPanel.lua`, `Protocol.lua`):**
+  - Root cause: In `v0.8`, `model:ReloadAndSeek(...)` called `SetUnit("player")` *before* `SeekModel(...)` stepped `CycleVariation` to the newly selected tabard. Because `CGTabardModelFrame::SetUnit("player")` in WoW: Forever `1.60.1` immediately composites whichever tabard variations `TabardModel` *currently* holds onto the 3D character torso, calling `SetUnit("player")` first baked the *previously* loaded design onto the 3D character while `SeekModel` parked the new design in memory for the next click.
+  - Fixed pipeline order: standalone 3D models now seek all 5 O(1)-decoded tabard axes (`BG` -> `BorderStyle` -> `BorderColor` -> `EmblemStyle` -> `EmblemColor`, max 291 steps) **synchronously in a single frame** and invoke `model:BakeCurrentTabard(target)` (`SetUnit("player")` + `ApplyCamera()`) **immediately after** `SeekModel` reaches `target` — so clicking **`"Laden"`**, **`"Ansehen"`**, **`"3D ansehen"`**, **`"Zufällig"`**, **`"Aktuelles laden"`**, **`"Übernehmen"`**, or Designer **`<` / `>`** arrows updates **both the 2D preview and the 3D character view together on the very first click**, while preserving camera rotation, zoom, and pan.
+  - Fixed initial cold-open 3D character torso rendering bare chest armor before the first edit and calibrated initial 3D camera framing only once the character `.m2` mesh is loaded (`unitLoaded == true`), centering the character cleanly in both the Member Window and the standalone Leader Panel.
+
 ## v0.8 (2026-12-07)
 
 ### Automatic 3D Character Tabard Preview Without Manual Reset

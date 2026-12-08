@@ -988,7 +988,7 @@ function Protocol:StartLeaderSession(model, isStandalone, isTestMode)
     end
 
     self.testModeActive = isTestMode and true or false
-    local design = GTV.TabardSync:ReadModel(model) or { ub = 0, lb = 0, ubo = 0, lbo = 0, ue = 0, le = 0 }
+    local design = GTV.TabardSync:GetEffectiveDesign(model) or { ub = 0, lb = 0, ubo = 0, lbo = 0, ue = 0, le = 0 }
     local meKey = GTV:GetPlayerKey()
     local meShort = GTV:ShortName(meKey)
     local sessionId = tostring(GTV.Storage:Now()) .. "_" .. tostring(math.random(100, 999))
@@ -1026,7 +1026,7 @@ function Protocol:StartLeaderSession(model, isStandalone, isTestMode)
             if GTV.TabardSync:IsValidDesign(startedSession.design) then
                 return
             end
-            local readyDesign = GTV.TabardSync:ReadModel(model)
+            local readyDesign = GTV.TabardSync:GetEffectiveDesign(model)
             if GTV.TabardSync:IsValidDesign(readyDesign) then
                 self:OnLeaderModelChanged(model, 0, 0, true)
                 return
@@ -1047,7 +1047,7 @@ function Protocol:ReinviteGuild()
         return
     end
     local s = self.session
-    local design = (s.leaderModel and GTV.TabardSync:ReadModel(s.leaderModel)) or s.design
+    local design = (s.leaderModel and GTV.TabardSync:GetEffectiveDesign(s.leaderModel)) or s.design
     s.design = GTV.TabardSync:CopyDesign(design) or s.design
     self:SendGuild(table.concat({
         "OPEN",
@@ -1108,8 +1108,7 @@ function Protocol:OnLeaderModelChanged(model, varIndex, delta, forceImmediate)
         if not p or not self:IsLeading() then
             return
         end
-        local design = (GTV.TabardSync:IsModelSeeking(p.model) and GTV.TabardSync:GetSeekTarget(p.model))
-            or GTV.TabardSync:ReadModel(p.model)
+        local design = GTV.TabardSync:GetEffectiveDesign(p.model)
         if not design or not GTV.TabardSync:IsValidDesign(design) then
             return
         end

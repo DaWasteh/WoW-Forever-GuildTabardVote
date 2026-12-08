@@ -148,18 +148,14 @@ end
 
 -- Never reads an intermediate half-seeked model when saving/submitting!
 local function GetCurrentEditorDesign()
-    if not win then
-        return currentDesign and GTV.TabardSync:CopyDesign(currentDesign) or nil
-    end
-    if GTV.TabardSync:IsModelSeeking(win.model) and currentDesign then
+    if GTV.TabardSync:IsValidDesign(currentDesign) then
         return GTV.TabardSync:CopyDesign(currentDesign)
     end
-    local d = GTV.TabardSync:ReadModel(win.model)
-    if d then
-        return d
-    end
-    if currentDesign then
-        return GTV.TabardSync:CopyDesign(currentDesign)
+    if win and win.model then
+        local d = GTV.TabardSync:GetEffectiveDesign(win.model)
+        if GTV.TabardSync:IsValidDesign(d) then
+            return d
+        end
     end
     return nil
 end
@@ -182,14 +178,20 @@ local function SyncInitialModelIfNeeded(myOpenSeq, tries)
         end
         return
     end
-    local d = GTV.TabardSync:ReadModel(win.model)
-    if d then
-        currentDesign = GTV.TabardSync:CopyDesign(d)
-        win.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
-        win.model.lastBakedDesign = GTV.TabardSync:CopyDesign(d)
-        win.preview2D:SetDesign(d)
-    elseif (tries or 0) < 10 then
-        C_Timer.After(0.06, function()
+    if win.model.unitLoaded then
+        local d = GTV.TabardSync:GetEffectiveDesign(win.model)
+        if d then
+            currentDesign = GTV.TabardSync:CopyDesign(d)
+            win.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
+            win.preview2D:SetDesign(d)
+            if not win.model:IsDesignBaked(d) then
+                DisplayDesign(d, previewLabel, 0, 0)
+            end
+            return
+        end
+    end
+    if (tries or 0) < 15 then
+        C_Timer.After(0.05, function()
             SyncInitialModelIfNeeded(myOpenSeq, (tries or 0) + 1)
         end)
     end
@@ -796,13 +798,13 @@ local function EnsureWindow()
         previewLabel = nil
         UpdateBanner()
 
-        local base = currentDesign or GTV.TabardSync:ReadModel(f.model)
+        local base = currentDesign or GTV.TabardSync:GetEffectiveDesign(f.model)
         local d = GTV.TabardSync:StepDesign(base, varIndex, delta, f.model)
         if d then
             currentDesign = GTV.TabardSync:CopyDesign(d)
             f.model.desiredDesign = GTV.TabardSync:CopyDesign(d)
             f.preview2D:SetDesign(d)
-            f.model:ReloadAndSeek(currentDesign, varIndex, delta, nil, 0.16)
+            f.model:ReloadAndSeek(currentDesign, varIndex, delta)
         end
         UI_MemberWindow:Refresh()
     end
