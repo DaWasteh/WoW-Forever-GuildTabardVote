@@ -168,6 +168,18 @@ local function SyncInitialModelIfNeeded(myOpenSeq, tries)
         return
     end
     if GTV.TabardSync:IsModelSeeking(win.model) then
+        if not currentDesign then
+            local tgt = GTV.TabardSync:GetSeekTarget(win.model)
+            if GTV.TabardSync:IsValidDesign(tgt) then
+                currentDesign = GTV.TabardSync:CopyDesign(tgt)
+                win.preview2D:SetDesign(currentDesign)
+                return
+            elseif (tries or 0) < 15 then
+                C_Timer.After(0.05, function()
+                    SyncInitialModelIfNeeded(myOpenSeq, (tries or 0) + 1)
+                end)
+            end
+        end
         return
     end
     if currentDesign then

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0 (2026-12-08)
+
+### True 1-Click Simultaneous 2D + 3D Loading & Exact View Position Preservation
+- **True 1-Click Simultaneous 2D & 3D Update Without Second `"Laden"` Press (`TabardSync.lua`, `UI_MemberWindow.lua`):**
+  - Root cause: In `v0.9`, `SetUnit("player")` ran on the *exact same Lua frame* as `CycleVariation`, before WoW's C++ DX12 renderer had completed an end-of-frame pass to decode and bind the newly selected `.blp` FileDataIDs (which is why pressing `"Laden"` a second time — when `0` `CycleVariation` calls ran and the `.blp` textures were already bound — immediately displayed the new tabard).
+  - Added 6 hidden `.blp` preload regions (`Texture:IsObjectLoaded()`) plus a post-seek `BAKE_SETTLE` phase (`>= 2` rendered frames with `0` `CycleVariation` calls + texture load readiness, ~45 ms) followed by an automatic confirm pass 3 rendered frames later — so **one single click** on **`"Laden"`**, **`"Ansehen"`**, **`"3D ansehen"`**, **`"Zufällig"`**, **`"Aktuelles laden"`**, **`"Übernehmen"`**, or Designer **`<` / `>`** arrows updates **2D and 3D together**.
+- **100% Locked 3D View Position, Zoom, Pan & Rotation Across Tabard Loads (`TabardSync.lua`):**
+  - Removed all internal mutation of `panY` / `panZ` during calibration (`zoomX`, `panY`, `panZ`, and `rotation` are now modified *exclusively* by user mouse controls or the explicit `"Reset"` button).
+  - Enforced the full C++ camera baseline (`SetPortraitZoom(0)` -> `SetCamDistanceScale(1.0)` -> `SetPosition(zoomX, panY, panZ)` -> `SetRotation(rotation, false)` + `SetFacing(rotation)`) synchronously after `SetUnit("player")`, inside `OnModelLoaded`, and across a 4-frame post-load camera lock (`0` idle CPU afterwards) so loading another tabard never shifts or resets the user's 3D view.
+
 ## v0.9 (2026-12-08)
 
 ### Synchronized Same-Click 2D & 3D Tabard Loading

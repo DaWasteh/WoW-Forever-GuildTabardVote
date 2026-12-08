@@ -365,6 +365,7 @@ function TabardSync:StepVariation(model, varIdx, step)
     end
     if model._isStandalone3D then
         model.lastBakedDesign = nil
+        model._lastCycleAt = GetTime and GetTime() or 0
     end
     model._inCycle = true
     local okCall = pcall(model.CycleVariation, model, varIdx, step)
@@ -487,7 +488,7 @@ local function StepFallback2D(model, outerVar, innerVar, matchFn, keyFn, fbState
 end
 
 -- Seek any TabardModel to an exact 6-fileID target design with ZERO idle CPU and strict wall-clock / step caps.
-function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBake)
+function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBake, isConfirmPass)
     if not model or not self:IsValidDesign(target) then
         if onDone then onDone(false) end
         return
@@ -497,6 +498,9 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
 
     local tgt = self:CopyDesign(target)
     model.desiredDesign = self:CopyDesign(tgt)
+    if model.PreloadDesignTextures then
+        model:PreloadDesignTextures(tgt)
+    end
 
     local tgtBStyle = self:DecodeBorder(tgt.ubo)
     local tgtEStyle, tgtECol = self:DecodeEmblem(tgt.ue)
@@ -509,6 +513,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
         tgtECol = tgtECol,
         onDone = onDone,
         forceBake = (forceBake == true),
+        isConfirmPass = (isConfirmPass == true),
         phase = "WAIT_READY",
         pass = 1,
         totalSteps = 0,
@@ -536,7 +541,7 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
         if success then
             if model.BakeCurrentTabard then
                 if job.forceBake or job.totalSteps > 0 or not model:IsDesignBaked(tgt) then
-                    model:BakeCurrentTabard(tgt)
+                    model:BakeCurrentTabard(tgt, job.isConfirmPass)
                 elseif model.ApplyCamera then
                     model:ApplyCamera()
                 end
@@ -638,6 +643,16 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
                 end
 
                 if TabardSync:DesignsEqual(cur, tgt) then
+                    local needsBake = model._isStandalone3D and model.BakeCurrentTabard
+                        and (job.forceBake or not model:IsDesignBaked(tgt))
+                    local recentCycle = (now - (model._lastCycleAt or -10)) < 0.045
+                    local texPending = model.AreDesignTexturesLoaded and not model:AreDesignTexturesLoaded(tgt)
+                    if needsBake and (recentCycle or texPending) then
+                        job.settleFrames = 0
+                        job.settleStartedAt = now
+                        setPhase("BAKE_SETTLE")
+                        return
+                    end
                     finish(true)
                     return
                 end
@@ -651,6 +666,12 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
                     job.totalSteps = job.totalSteps + 1
                     cur = TabardSync:ReadModel(model)
                     if cur and TabardSync:DesignsEqual(cur, tgt) then
+                        if model._isStandalone3D and model.BakeCurrentTabard then
+                            job.settleFrames = 0
+                            job.settleStartedAt = now
+                            setPhase("BAKE_SETTLE")
+                            return
+                        end
                         finish(true)
                         return
                     end
@@ -845,9 +866,38 @@ function TabardSync:SeekModel(model, target, hintVar, hintDelta, onDone, forceBa
             -- PHASE 4: Final 6-FileDataID verification (single retry pass max)
             elseif job.phase == "VERIFY" then
                 if cur and TabardSync:DesignsEqual(cur, tgt) then
+                    if model._isStandalone3D and model.BakeCurrentTabard
+                        and (job.forceBake or job.totalSteps > 0 or not model:IsDesignBaked(tgt)) then
+                        job.settleFrames = 0
+                        job.settleStartedAt = now
+                        setPhase("BAKE_SETTLE")
+                        return
+                    end
                     finish(true)
                     return
                 elseif job.pass < 2 and job.tgtEStyle ~= nil and job.tgtBStyle ~= nil then
+                    job.pass = job.pass + 1
+                    setPhase("BG")
+                else
+                    finish(false)
+                    return
+                end
+
+            -- PHASE 5: Wait >= 2 rendered frames + BLP texture readiness with ZERO CycleVariation calls
+            -- before calling SetUnit("player"), so C++ composites the newly bound tabard on the 1st click!
+            elseif job.phase == "BAKE_SETTLE" then
+                job.settleFrames = (job.settleFrames or 0) + 1
+                local elapsedSettle = now - (job.settleStartedAt or now)
+                local texReady = (not model.AreDesignTexturesLoaded)
+                    or model:AreDesignTexturesLoaded(tgt)
+                    or (elapsedSettle >= 0.28)
+                if job.settleFrames < 2 or elapsedSettle < 0.045 or not texReady then
+                    return
+                end
+                if cur and TabardSync:DesignsEqual(cur, tgt) then
+                    finish(true)
+                    return
+                elseif job.pass < 2 then
                     job.pass = job.pass + 1
                     setPhase("BG")
                 else
@@ -977,7 +1027,6 @@ function TabardSync:Create3DModel(parent, width, height)
     model.zoomX = model.defaultZoomX
     model.panY = model.defaultPanY
     model.panZ = model.defaultPanZ
-    model.cameraCalibrated = false
     model.initialized = false
     model.unitInitialized = false
     model.unitLoaded = false
@@ -990,8 +1039,11 @@ function TabardSync:Create3DModel(parent, width, height)
     model._resumingFromDrag = false
     model._wasBakingDuringDrag = false
     model._onShowTimer = nil
-    model._confirmBakeTimer = nil
+    model._confirmBakeDriver = nil
     model._confirmBakeSeq = 0
+    model._confirmBakeActive = false
+    model._camLockDriver = nil
+    model._camLockFrames = 0
     model._pendingReloadTimer = nil
     model._pendingReloadOnDone = nil
     model._reloadTimerSeq = 0
@@ -1000,14 +1052,64 @@ function TabardSync:Create3DModel(parent, width, height)
     model._inCycle = false
     model._awaitingUnitLoad = false
     model._lastSetUnitAt = -10
+    model._lastCycleAt = -10
 
-    local function safeSetRotation(rad)
-        if not model.SetRotation then
+    -- 6 hidden 1x1 preload textures so WoW's CTextureManager decodes & pins all 6 BLP FileDataIDs
+    -- in GPU cache and reports IsObjectLoaded() == true BEFORE SetUnit("player") composites the 3D torso!
+    model._preloadTextures = {}
+    for i = 1, 6 do
+        local pt = model:CreateTexture(nil, "BACKGROUND")
+        pt:SetSize(1, 1)
+        pt:SetPoint("TOPLEFT", model, "TOPLEFT", 0, 0)
+        pt:SetAlpha(0)
+        model._preloadTextures[i] = pt
+    end
+
+    local function preloadDesignTextures(d)
+        if not d then
             return
         end
-        local ok = pcall(model.SetRotation, model, rad or 0, false)
-        if not ok then
-            pcall(model.SetRotation, model, rad or 0)
+        local ids = { d.ub, d.lb, d.ubo, d.lbo, d.ue, d.le }
+        for i = 1, 6 do
+            local fid = tonumber(ids[i]) or 0
+            local pt = model._preloadTextures[i]
+            pt._expectedFid = fid
+            if fid > 0 then
+                pt:SetTexture(fid)
+                pt:Show()
+            else
+                pt:SetTexture(nil)
+                pt:Hide()
+            end
+        end
+    end
+
+    local function areDesignTexturesLoaded(d)
+        if not d then
+            return true
+        end
+        for i = 1, 6 do
+            local pt = model._preloadTextures[i]
+            if pt and (pt._expectedFid or 0) > 0 and pt.IsObjectLoaded then
+                local ok, loaded = pcall(pt.IsObjectLoaded, pt)
+                if ok and loaded == false then
+                    return false
+                end
+            end
+        end
+        return true
+    end
+
+    local function safeSetRotation(rad)
+        local r = rad or 0
+        if model.SetRotation then
+            local ok = pcall(model.SetRotation, model, r, false)
+            if not ok then
+                pcall(model.SetRotation, model, r)
+            end
+        end
+        if model.SetFacing then
+            pcall(model.SetFacing, model, r)
         end
     end
 
@@ -1016,44 +1118,52 @@ function TabardSync:Create3DModel(parent, width, height)
             return
         end
         if model.SetPosition then
-            pcall(model.SetPosition, model, model.zoomX, model.panY, model.panZ)
+            pcall(model.SetPosition, model, model.zoomX or model.defaultZoomX, model.panY or 0, model.panZ or 0)
         end
     end
 
+    -- Deterministic full camera restoration: NEVER mutates model.zoomX, model.panY, model.panZ, or model.rotation!
+    -- Always enforces C++ camera baseline (PortraitZoom 0 -> CamDistanceScale 1.0) FIRST, then applies
+    -- the user's exact (zoomX, panY, panZ) and rotation so loading another tabard NEVER shifts the view!
     local function applyCamera()
         if not model:IsVisible() then
             return
+        end
+        if model.SetPortraitZoom then
+            pcall(model.SetPortraitZoom, model, 0)
+        end
+        if model.SetCamDistanceScale then
+            pcall(model.SetCamDistanceScale, model, 1.0)
         end
         applyPositionOnly()
         safeSetRotation(model.rotation or 0)
     end
 
-    local function calibrateAndApply()
-        if not model:IsVisible() then
-            return
+    local function stopCameraLock()
+        model._camLockFrames = 0
+        if model._camLockDriver then
+            model._camLockDriver:SetScript("OnUpdate", nil)
         end
-        if not model.cameraCalibrated and model.unitLoaded then
-            model.cameraCalibrated = true
-            if model.SetPortraitZoom then
-                pcall(model.SetPortraitZoom, model, 0)
-            end
-            if model.SetCamDistanceScale then
-                pcall(model.SetCamDistanceScale, model, 1.0)
-            end
-            if model.RefreshCamera then
-                pcall(model.RefreshCamera, model)
-            end
-            if model.GetPosition then
-                local ok, _, py, pz = pcall(model.GetPosition, model)
-                if ok and py and pz and math.abs(py) < 0.05 and math.abs(pz) < 0.05 then
-                    model.defaultPanY = 0.34
-                    model.defaultPanZ = 0.16
-                    model.panY = model.defaultPanY
-                    model.panZ = model.defaultPanZ
-                end
-            end
+    end
+
+    -- Re-applies the user's exact camera across the N rendered frames immediately following SetUnit("player"),
+    -- overriding WoW's asynchronous post-SetUnit camera auto-framing on whichever tick it fires (0 idle CPU after N frames!).
+    local function lockCameraFrames(numFrames)
+        model._camLockFrames = math.max(model._camLockFrames or 0, numFrames or 4)
+        if not model._camLockDriver then
+            model._camLockDriver = CreateFrame("Frame", nil, UIParent)
         end
-        applyCamera()
+        model._camLockDriver:SetScript("OnUpdate", function()
+            if not model:IsVisible() or model._dragPaused or (model._camLockFrames or 0) <= 0 then
+                stopCameraLock()
+                return
+            end
+            model._camLockFrames = model._camLockFrames - 1
+            applyCamera()
+            if model._camLockFrames <= 0 then
+                stopCameraLock()
+            end
+        end)
     end
 
     local function restoreDesiredIfNeeded()
@@ -1082,61 +1192,74 @@ function TabardSync:Create3DModel(parent, width, height)
 
     local function cancelConfirmBakeTimer()
         model._confirmBakeSeq = (model._confirmBakeSeq or 0) + 1
-        if model._confirmBakeTimer then
-            if model._confirmBakeTimer.Cancel then
-                model._confirmBakeTimer:Cancel()
-            end
-            model._confirmBakeTimer = nil
+        model._confirmBakeActive = false
+        if model._confirmBakeDriver then
+            model._confirmBakeDriver:SetScript("OnUpdate", nil)
         end
     end
 
-    -- Composite-bake TabardModel's CURRENT variations onto the 3D character torso AFTER seeking has parked
-    -- all 5 axes on `bakedTarget`, while preserving the user's exact camera rotation, zoom, and pan!
-    local function bakeCurrentTabard(bakedTarget, isConfirmPass)
-        cancelConfirmBakeTimer()
+    local function executeSingleUnitBake(bakedTarget)
         if not model:IsVisible() or model._dragPaused or model._inSetUnit then
             return false
         end
         local now = GetTime and GetTime() or 0
-        local sameTickAsPrevSetUnit = (not isConfirmPass) and (now > 0) and (model._lastSetUnitAt == now)
         model.unitInitialized = true
         model._awaitingUnitLoad = false
         model._lastSetUnitAt = now
         model._inSetUnit = true
         pcall(model.SetUnit, model, "player")
         model._inSetUnit = false
-        calibrateAndApply()
+        applyCamera()
+        lockCameraFrames(4)
         if bakedTarget and TabardSync:IsValidDesign(bakedTarget) then
             model.lastBakedDesign = TabardSync:CopyDesign(bakedTarget)
         end
-        -- Cold-start safeguard: if initial unit attachment ran SetUnit("player") on this exact same frame timestamp,
-        -- schedule one 30ms next-tick confirm pass so DX12 never skips a second same-tick SetUnit composite upload.
-        if sameTickAsPrevSetUnit and bakedTarget and C_Timer and (C_Timer.NewTimer or C_Timer.After) then
+        return true
+    end
+
+    -- Composite-bake TabardModel's CURRENT variations onto the 3D character torso AFTER BAKE_SETTLE has parked
+    -- all 5 axes on `bakedTarget` and loaded all 6 BLP files, plus 1 automatic confirm pass 3+ rendered frames later
+    -- so a single click ALWAYS updates 3D & 2D together without ever altering the camera view!
+    local function bakeCurrentTabard(bakedTarget, isConfirmPass)
+        cancelConfirmBakeTimer()
+        if not executeSingleUnitBake(bakedTarget) then
+            return false
+        end
+        if (not isConfirmPass) and bakedTarget and TabardSync:IsValidDesign(bakedTarget) then
             local confirmCopy = TabardSync:CopyDesign(bakedTarget)
             local mySeq = model._confirmBakeSeq
-            local function runConfirmBake()
+            local startedAt = GetTime and GetTime() or 0
+            local framesWaited = 0
+            model._confirmBakeActive = true
+            if not model._confirmBakeDriver then
+                model._confirmBakeDriver = CreateFrame("Frame", nil, UIParent)
+            end
+            model._confirmBakeDriver:SetScript("OnUpdate", function()
                 if model._confirmBakeSeq ~= mySeq then
+                    cancelConfirmBakeTimer()
                     return
                 end
-                model._confirmBakeTimer = nil
                 if not model:IsVisible() or model._dragPaused or TabardSync:IsModelSeeking(model) then
+                    cancelConfirmBakeTimer()
                     return
                 end
                 if model.desiredDesign and not TabardSync:DesignsEqual(model.desiredDesign, confirmCopy) then
+                    cancelConfirmBakeTimer()
                     return
                 end
+                framesWaited = framesWaited + 1
+                local now = GetTime and GetTime() or 0
+                if framesWaited < 3 or (now - startedAt) < 0.075 then
+                    return
+                end
+                cancelConfirmBakeTimer()
                 local cur = TabardSync:ReadModel(model)
                 if cur and TabardSync:DesignsEqual(cur, confirmCopy) then
-                    bakeCurrentTabard(confirmCopy, true)
+                    executeSingleUnitBake(confirmCopy)
                 else
-                    TabardSync:SeekModel(model, confirmCopy, 0, 0, nil, true)
+                    TabardSync:SeekModel(model, confirmCopy, 0, 0, nil, true, true)
                 end
-            end
-            if C_Timer.NewTimer then
-                model._confirmBakeTimer = C_Timer.NewTimer(0.03, runConfirmBake)
-            else
-                C_Timer.After(0.03, runConfirmBake)
-            end
+            end)
         end
         return true
     end
@@ -1162,24 +1285,24 @@ function TabardSync:Create3DModel(parent, width, height)
                 pcall(model.InitializeTabardColors, model)
                 model._inCycle = false
                 model.initialized = true
+                model._lastCycleAt = now
             end
             model._inSetUnit = false
-            calibrateAndApply()
+            applyCamera()
+            lockCameraFrames(4)
             if not skipInitialBake and model.unitLoaded then
                 local initDesign = TabardSync:ReadModel(model)
                 if TabardSync:IsValidDesign(initDesign) then
-                    bakeCurrentTabard(initDesign, false)
+                    TabardSync:SeekModel(model, initDesign, 0, 0, nil, true)
                 end
             end
         end
     end
 
-    -- Synchronized 2D + 3D tabard loader:
-    -- 1. Ensures unit is attached once (NEVER calls SetUnit before seeking on an initialized model, which previously
-    --    baked the old design 1 click behind!).
-    -- 2. Seeks all 5 O(1)-decoded tabard axes synchronously in 1 frame.
-    -- 3. Calls BakeCurrentTabard(target) (SetUnit("player") + ApplyCamera) AFTER seeking reaches target so 2D and 3D
-    --    always update together on the exact same click!
+    -- Synchronized 1-click 2D + 3D tabard loader:
+    -- 1. Preloads all 6 BLP FileDataIDs and seeks all 5 O(1)-decoded axes in 1 frame.
+    -- 2. Waits >= 2 rendered frames + IsObjectLoaded() with 0 CycleVariation calls (BAKE_SETTLE), then bakes onto
+    --    the 3D character torso with a multi-frame camera lock so the user's view position never changes!
     local function reloadAndSeekModel(target, hintVar, hintDelta, onDone, delayOverride)
         if not target or not TabardSync:IsValidDesign(target) then
             if onDone then onDone(false, false) end
@@ -1188,6 +1311,7 @@ function TabardSync:Create3DModel(parent, width, height)
         cancelOnShowTimer()
         cancelConfirmBakeTimer()
         model.desiredDesign = TabardSync:CopyDesign(target)
+        preloadDesignTextures(target)
         TabardSync:CancelSeek(model)
 
         if not model:IsVisible() or model._dragPaused then
@@ -1197,16 +1321,10 @@ function TabardSync:Create3DModel(parent, width, height)
 
         local now = GetTime and GetTime() or 0
         local justShown = (now > 0 and model._justShownAt == now)
-        local sinceLastSetUnit = now - (model._lastSetUnitAt or -10)
         local delay = delayOverride or 0
-        if delay <= 0 then
-            if justShown then
-                -- Defer 1 render tick when the 3D stage just transitioned from hidden to shown so DX12 layout is ready
-                delay = 0.03
-            elseif sinceLastSetUnit < 0.05 then
-                -- Coalesce rapid >20/s multi-clicks cleanly into a single seek + bake
-                delay = 0.05 - sinceLastSetUnit
-            end
+        if delay <= 0 and justShown then
+            -- Defer 1 render tick when the 3D stage just transitioned from hidden to shown so DX12 layout is ready
+            delay = 0.03
         end
 
         local tgtCopy = TabardSync:CopyDesign(target)
@@ -1281,8 +1399,14 @@ function TabardSync:Create3DModel(parent, width, height)
     function model:ReloadAndSeek(target, hintVar, hintDelta, onDone, delayOverride)
         reloadAndSeekModel(target, hintVar, hintDelta, onDone, delayOverride)
     end
-    function model:BakeCurrentTabard(bakedTarget)
-        return bakeCurrentTabard(bakedTarget, false)
+    function model:BakeCurrentTabard(bakedTarget, isConfirmPass)
+        return bakeCurrentTabard(bakedTarget, isConfirmPass == true)
+    end
+    function model:PreloadDesignTextures(d)
+        preloadDesignTextures(d)
+    end
+    function model:AreDesignTexturesLoaded(d)
+        return areDesignTexturesLoaded(d)
     end
     function model:CancelPendingBake()
         cancelConfirmBakeTimer()
@@ -1305,10 +1429,11 @@ function TabardSync:Create3DModel(parent, width, height)
     function model:SetWindowDragging(isDragging)
         if isDragging then
             if not self._dragPaused then
-                self._wasBakingDuringDrag = TabardSync:IsModelSeeking(self) or (self._confirmBakeTimer ~= nil)
+                self._wasBakingDuringDrag = TabardSync:IsModelSeeking(self) or (self._confirmBakeActive == true)
                 TabardSync:CancelSeek(self)
                 cancelOnShowTimer()
                 cancelConfirmBakeTimer()
+                stopCameraLock()
                 self._dragPaused = true
                 self._wasShownBeforeDrag = self:IsShown()
                 if self._wasShownBeforeDrag then
@@ -1377,6 +1502,7 @@ function TabardSync:Create3DModel(parent, width, height)
     model:SetScript("OnHide", function()
         cancelOnShowTimer()
         cancelConfirmBakeTimer()
+        stopCameraLock()
         if not model._dragPaused and not model.unitLoaded then
             model.unitInitialized = false
         end
@@ -1404,11 +1530,13 @@ function TabardSync:Create3DModel(parent, width, height)
                 pcall(model.InitializeTabardColors, model)
                 model._inCycle = false
                 model.initialized = true
+                model._lastCycleAt = GetTime and GetTime() or 0
             end
-            calibrateAndApply()
+            applyCamera()
+            lockCameraFrames(4)
             local job = activeSeeks[model]
             if job then
-                if job.phase ~= "WAIT_READY" then
+                if job.phase ~= "WAIT_READY" and job.phase ~= "BAKE_SETTLE" then
                     job.phase = "BG"
                     job.axisState = nil
                     job.fbState = nil
@@ -1418,12 +1546,12 @@ function TabardSync:Create3DModel(parent, width, height)
             elseif not skipInitialBake then
                 local initDesign = TabardSync:ReadModel(model)
                 if TabardSync:IsValidDesign(initDesign) then
-                    bakeCurrentTabard(initDesign, true)
+                    TabardSync:SeekModel(model, initDesign, 0, 0, nil, true)
                 end
             end
             return
         end
-        calibrateAndApply()
+        applyCamera()
     end)
 
     -- Only handle window/scale resize events with strict 1s debounce (no UNIT_MODEL_CHANGED storm!)
@@ -1436,6 +1564,9 @@ function TabardSync:Create3DModel(parent, width, height)
         local now = GetTime and GetTime() or 0
         if (now - (model._lastSetUnitAt or 0)) < 1.0 then
             return
+        end
+        if model.RefreshCamera then
+            pcall(model.RefreshCamera, model)
         end
         forceReloadModel(nil)
     end)
